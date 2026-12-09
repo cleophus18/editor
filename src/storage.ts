@@ -1,8 +1,10 @@
-import type { EditorProject } from './types'
+import type { EditorProject, MediaAsset } from './types'
 
 const DB_NAME = 'frameforge-local'
 const STORE_NAME = 'projects'
 export const DB_VERSION = 2
+export const PROJECT_DB_NAME = DB_NAME
+export const PROJECT_STORE_NAME = STORE_NAME
 
 export type ProjectStorageErrorCode =
   | 'indexeddb-unavailable'
@@ -77,10 +79,11 @@ export const normalizeStoredProject = (value: unknown): EditorProject | null => 
 }
 
 export const projectRevision = (project: EditorProject): number =>
-  Math.max(
-    typeof project.storageRevision === 'number' ? project.storageRevision : 0,
-    typeof project.updatedAt === 'number' ? project.updatedAt : 0,
-  )
+  typeof project.storageRevision === 'number'
+    ? project.storageRevision
+    : typeof project.updatedAt === 'number'
+      ? project.updatedAt
+      : 0
 
 export const createOperationQueue = () => {
   let tail: Promise<unknown> = Promise.resolve()
@@ -94,6 +97,33 @@ export const createOperationQueue = () => {
 const enqueue = createOperationQueue()
 let databasePromise: Promise<IDBDatabase> | null = null
 let latestRevisionByProject = new Map<string, number>()
+
+export interface LoadedProjectsResult {
+  projects: EditorProject[]
+  totalRecordCount: number
+  invalidRecordCount: number
+}
+
+export const restoreProjectMediaUrls = (
+  project: EditorProject,
+  createObjectUrl: (blob: Blob) => string,
+): EditorProject => {
+  const urlsByBlob = new Map<Blob, string>()
+  const restoreAsset = <T extends MediaAsset>(asset: T): T => {
+    if (!(asset.blob instanceof Blob)) return { ...asset, url: undefined }
+    let url = urlsByBlob.get(asset.blob)
+    if (!url) {
+      url = createObjectUrl(asset.blob)
+      urlsByBlob.set(asset.blob, url)
+    }
+    return { ...asset, url }
+  }
+  return {
+    ...project,
+    media: project.media.map((asset) => restoreAsset(asset)),
+    stickers: (project.stickers ?? []).map((asset) => restoreAsset(asset)),
+  }
+}
 
 const storageError = (error: unknown): ProjectStorageError => {
   if (error instanceof ProjectStorageError) return error
@@ -110,7 +140,7 @@ const storageError = (error: unknown): ProjectStorageError => {
   return new ProjectStorageError('Could not access local project storage.', 'unknown', error)
 }
 
-const openDatabase = (): Promise<IDBDatabase> => {
+export const openDatabase = (): Promise<IDBDatabase> => {
   if (databasePromise) return databasePromise
   if (typeof indexedDB === 'undefined') {
     return Promise.reject(new ProjectStorageError(
@@ -119,6 +149,7 @@ const openDatabase = (): Promise<IDBDatabase> => {
     ))
   }
 
+  let settled = false
   databasePromise = new Promise<IDBDatabase>((resolve, reject) => {
     const request = indexedDB.open(DB_NAME, DB_VERSION)
 
@@ -145,14 +176,29 @@ const openDatabase = (): Promise<IDBDatabase> => {
 
     request.onsuccess = () => {
       const db = request.result
-      db.onversionchange = () => db.close()
+      if (settled) {
+        db.onversionchange = null
+        db.close()
+        return
+      }
+      settled = true
+      db.onversionchange = () => {
+        db.close()
+        databasePromise = null
+      }
       db.onclose = () => {
         if (databasePromise) databasePromise = null
       }
       resolve(db)
     }
-    request.onerror = () => reject(storageError(request.error))
+    request.onerror = () => {
+      if (settled) return
+      settled = true
+      reject(storageError(request.error))
+    }
     request.onblocked = () => {
+      if (settled) return
+      settled = true
       reject(new ProjectStorageError(
         'Project storage upgrade is blocked by another open Frameforge tab. Close it and try again.',
         'blocked',
@@ -226,6 +272,21 @@ export const loadProjects = (): Promise<EditorProject[]> =>
     return valid
   })
 
+export const loadProjectsWithRecovery = (): Promise<LoadedProjectsResult> =>
+  enqueue(async () => {
+    const records = await withStore<EditorProject[]>('readonly', (store) => store.getAll())
+    const projects: EditorProject[] = []
+    for (const record of records) {
+      const normalized = normalizeStoredProject(record)
+      if (normalized) projects.push(normalized)
+    }
+    return {
+      projects,
+      totalRecordCount: records.length,
+      invalidRecordCount: records.length - projects.length,
+    }
+  })
+
 export const deleteProject = (id: string): Promise<IDBValidKey | undefined> =>
   enqueue(() => withStore('readwrite', (store) => store.delete(id)))
 
@@ -236,3 +297,8 @@ export const closeProjectDatabase = () =>
     db.close()
     databasePromise = null
   })
+
+export const resetProjectStorageForTests = async () => {
+  await closeProjectDatabase()
+  latestRevisionByProject = new Map<string, number>()
+}

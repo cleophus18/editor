@@ -12,7 +12,7 @@ import {
 import type { AppliedFilter, EditorProject, EffectPack, FilterCategory, FilterPreset, MediaAsset, MediaKind, ProjectFont, SpeedRamp, Sticker, StickerAsset, TimelineClip, TimelineTrack, TrackKind, TransitionKind } from './types'
 import { activeTransitionPairs, addKeyframeToClip, ANIMATABLE_PROPERTIES, applyCanvasTransition, audioGainAt, animatedClipSettings, clipEnd, createProject, DEFAULT_OVERLAY_LAYOUT, DEFAULT_TRACKS, drawFilterOverlays, drawTransitionOverlay, effectiveFilters, evaluateSpeedAt, filterCss, filterOverlayStyle, FILTER_CATEGORIES, FILTER_PRESETS, formatTime, keyframesForProperty, makeAppliedFilter, makeSpeedPoint, MARKER_COLORS, motionBlurOffsets, normalizeOverlayClip, projectDuration, removeKeyframeFromClip, staticPropertyValue, transitionStyle, transitionOverlayStyle, TRANSITION_CATEGORIES, TRANSITION_PRESET_BY_ID, TRANSITION_PRESETS, visualClipLayout, visualClipOrder } from './types'
 import type { AnimatableProperty, EasingType, StickerCategory, TimelineMarker } from './types'
-import { deleteProject, getStorageErrorMessage, loadProjects, saveProject } from './storage'
+import { deleteProject, getStorageErrorMessage, loadProjectsWithRecovery, restoreProjectMediaUrls, saveProject } from './storage'
 import { validateEffectPack } from './effect-packs'
 import EffectCover from './EffectCover'
 import { convertVideoToMp4 } from './video-conversion'
@@ -88,15 +88,8 @@ const dimensionsForAspect = (aspect: string, height = 1080) => {
   return { width: Math.round(outputHeight * ratioWidth / ratioHeight), height: outputHeight }
 }
 
-const restoreMediaUrls = (project: EditorProject): EditorProject => ({
-  ...project,
-  media: project.media.map((asset) => {
-    if (asset.url && asset.url.startsWith('blob:')) return asset
-    return asset.blob instanceof Blob
-      ? { ...asset, url: URL.createObjectURL(asset.blob) }
-      : { ...asset, url: undefined }
-  }),
-})
+const restoreMediaUrls = (project: EditorProject): EditorProject =>
+  restoreProjectMediaUrls(project, (blob) => URL.createObjectURL(blob))
 
 const readMetadata = (file: File, kind: MediaKind) => new Promise<{ duration: number; width: number; height: number }>((resolve) => {
   if (kind === 'image') {
@@ -371,8 +364,8 @@ function App() {
   }, [report])
 
   useEffect(() => {
-    loadProjects().then((loaded) => {
-      const normalized = loaded.map((item) => ({
+    loadProjectsWithRecovery().then((result) => {
+      const normalized = result.projects.map((item) => ({
         ...item,
         fonts: item.fonts ?? [],
         stickers: item.stickers ?? [],
@@ -382,22 +375,24 @@ function App() {
         settings: { ...(item.settings ?? {}), aspectRatio: item.settings?.aspectRatio ?? '16:9', brightness: item.settings?.brightness ?? 100, contrast: item.settings?.contrast ?? 100, saturation: item.settings?.saturation ?? 100, blur: item.settings?.blur ?? 0, filterPreset: item.settings?.filterPreset ?? 'none', filterIntensity: item.settings?.filterIntensity ?? 100 },
         media: item.media.map((asset) => ({ ...asset, duration: isFinitePositive(asset.duration) ? asset.duration : 0 })),
         ...dimensionsForAspect(item.settings?.aspectRatio ?? '16:9'),
-      })).map(restoreMediaUrls)
-      if (loaded.length !== normalized.length) {
+      }))
+      if (result.invalidRecordCount > 0) {
         report('Some project records could not be recovered. Valid projects were left untouched.')
       }
-      normalized.forEach((item) => {
-        const missingMedia = item.media.filter((asset) => !(asset.blob instanceof Blob)).length
-        if (missingMedia) report(`"${item.name}" has ${missingMedia} missing media file${missingMedia === 1 ? '' : 's'}. The project structure was kept; export a backup if it is complete elsewhere.`)
-        item.media.forEach((asset) => {
-          if (asset.url) mediaUrlsRef.current.add(asset.url)
-        })
-      })
       setProjects(normalized.sort((a, b) => b.updatedAt - a.updatedAt))
       if (normalized.length && screenRef.current === 'home') {
         const latest = normalized.sort((a, b) => b.updatedAt - a.updatedAt)[0]
         latest.fonts.forEach((font) => void registerFont(font).catch(() => report(`Could not load font: ${font.name}`)))
-        setProject(restoreMediaUrls(latest))
+        const restored = restoreMediaUrls(latest)
+        restored.media.forEach((asset) => {
+          if (asset.url) mediaUrlsRef.current.add(asset.url)
+        })
+        restored.stickers.forEach((asset) => {
+          if (asset.url) mediaUrlsRef.current.add(asset.url)
+        })
+        const missingMedia = restored.media.filter((asset) => !(asset.blob instanceof Blob)).length
+        if (missingMedia) report(`"${restored.name}" has ${missingMedia} missing media file${missingMedia === 1 ? '' : 's'}. The project structure was kept; export a backup if it is complete elsewhere.`)
+        setProject(restored)
       }
     }).catch((error: unknown) => report(`Could not load projects: ${getStorageErrorMessage(error)} Existing browser data was not deleted.`))
   }, [report])
@@ -623,6 +618,9 @@ function App() {
       setFuture([])
     }
     if (imported.length || importedFonts.length || subtitleClips.length) {
+      imported.forEach((asset) => {
+        if (asset.url) mediaUrlsRef.current.add(asset.url)
+      })
       setProject((previous) => ({
         ...previous,
         media: [...previous.media, ...imported],
@@ -1467,6 +1465,8 @@ function App() {
   const setProjectName = (name: string) => setProject((previous) => ({ ...previous, name }))
 
   const openProject = (item: EditorProject) => {
+    mediaUrlsRef.current.forEach((url) => URL.revokeObjectURL(url))
+    mediaUrlsRef.current.clear()
     const recovered = restoreMediaUrls({
       ...item,
       fonts: item.fonts ?? [],
@@ -1475,6 +1475,9 @@ function App() {
       settings: { ...(item.settings ?? {}), aspectRatio: item.settings?.aspectRatio ?? '16:9', brightness: item.settings?.brightness ?? 100, contrast: item.settings?.contrast ?? 100, saturation: item.settings?.saturation ?? 100, blur: item.settings?.blur ?? 0, filterPreset: item.settings?.filterPreset ?? 'none', filterIntensity: item.settings?.filterIntensity ?? 100 },
     })
     recovered.media.forEach((asset) => {
+      if (asset.url) mediaUrlsRef.current.add(asset.url)
+    })
+    recovered.stickers.forEach((asset) => {
       if (asset.url) mediaUrlsRef.current.add(asset.url)
     })
     recovered.fonts.forEach((font) => void registerFont(font).catch(() => report(`Could not load font: ${font.name}`)))
@@ -1486,6 +1489,8 @@ function App() {
   }
 
   const createNewProject = () => {
+    mediaUrlsRef.current.forEach((url) => URL.revokeObjectURL(url))
+    mediaUrlsRef.current.clear()
     const next = createProject()
     setProject(next)
     setHistory([])
@@ -1923,7 +1928,7 @@ function App() {
         if (!asset.data) throw new Error(`Missing embedded media: ${asset.name}`)
         const response = await fetch(asset.data)
         const blob = await response.blob()
-        return { ...asset, blob, url: URL.createObjectURL(blob) }
+        return { ...asset, blob, url: undefined }
       }))
       const fonts = await Promise.all((parsed.fonts ?? []).map(async (font) => {
         if (font.blob instanceof Blob) return font as ProjectFont
@@ -1932,11 +1937,14 @@ function App() {
         const blob = await response.blob()
         return { ...font, blob }
       }))
-      const restored: EditorProject = {
+      const restoredBase: EditorProject = {
         ...parsed,
         media,
         fonts,
-        stickers: parsed.stickers ?? [],
+        stickers: (parsed.stickers ?? []).map((sticker) => {
+          const matchingMedia = media.find((asset) => asset.id === sticker.id)
+          return matchingMedia ? { ...sticker, blob: matchingMedia.blob, url: undefined } : sticker
+        }),
         clips: parsed.clips.map((clip) => normalizeOverlayClip({
           ...clip,
           duration: isFinitePositive(clip.duration) ? clip.duration : 0.1,
@@ -1945,6 +1953,15 @@ function App() {
         settings: { ...(parsed.settings ?? {}), aspectRatio: parsed.settings?.aspectRatio ?? '16:9', brightness: parsed.settings?.brightness ?? 100, contrast: parsed.settings?.contrast ?? 100, saturation: parsed.settings?.saturation ?? 100, blur: parsed.settings?.blur ?? 0, filterPreset: parsed.settings?.filterPreset ?? 'none', filterIntensity: parsed.settings?.filterIntensity ?? 100 },
         updatedAt: Date.now(),
       }
+      mediaUrlsRef.current.forEach((url) => URL.revokeObjectURL(url))
+      mediaUrlsRef.current.clear()
+      const restored = restoreMediaUrls(restoredBase)
+      restored.media.forEach((asset) => {
+        if (asset.url) mediaUrlsRef.current.add(asset.url)
+      })
+      restored.stickers.forEach((asset) => {
+        if (asset.url) mediaUrlsRef.current.add(asset.url)
+      })
       fonts.forEach((font) => void registerFont(font).catch(() => report(`Could not load font: ${font.name}`)))
       setProject(restored)
       setScreen('editor')
