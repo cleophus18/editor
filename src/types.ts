@@ -218,6 +218,7 @@ export interface EditorProject {
   name: string
   createdAt: number
   updatedAt: number
+  storageRevision?: number
   width: number
   height: number
   fps: number

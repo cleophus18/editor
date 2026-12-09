@@ -12,7 +12,7 @@ import {
 import type { AppliedFilter, EditorProject, EffectPack, FilterCategory, FilterPreset, MediaAsset, MediaKind, ProjectFont, SpeedRamp, Sticker, StickerAsset, TimelineClip, TimelineTrack, TrackKind, TransitionKind } from './types'
 import { activeTransitionPairs, addKeyframeToClip, ANIMATABLE_PROPERTIES, applyCanvasTransition, audioGainAt, animatedClipSettings, clipEnd, createProject, DEFAULT_OVERLAY_LAYOUT, DEFAULT_TRACKS, drawFilterOverlays, drawTransitionOverlay, effectiveFilters, evaluateSpeedAt, filterCss, filterOverlayStyle, FILTER_CATEGORIES, FILTER_PRESETS, formatTime, keyframesForProperty, makeAppliedFilter, makeSpeedPoint, MARKER_COLORS, motionBlurOffsets, normalizeOverlayClip, projectDuration, removeKeyframeFromClip, staticPropertyValue, transitionStyle, transitionOverlayStyle, TRANSITION_CATEGORIES, TRANSITION_PRESET_BY_ID, TRANSITION_PRESETS, visualClipLayout, visualClipOrder } from './types'
 import type { AnimatableProperty, EasingType, StickerCategory, TimelineMarker } from './types'
-import { deleteProject, loadProjects, saveProject } from './storage'
+import { deleteProject, getStorageErrorMessage, loadProjects, saveProject } from './storage'
 import { validateEffectPack } from './effect-packs'
 import EffectCover from './EffectCover'
 import { convertVideoToMp4 } from './video-conversion'
@@ -71,6 +71,7 @@ const parseSrt = (source: string, startIndex: number): TimelineClip[] => {
 }
 
 const registerFont = async (font: ProjectFont) => {
+  if (!(font.blob instanceof Blob)) throw new Error(`Font "${font.name}" is missing its file data`)
   const url = URL.createObjectURL(font.blob)
   try {
     const face = new FontFace(font.family, `url("${url}")`)
@@ -91,7 +92,9 @@ const restoreMediaUrls = (project: EditorProject): EditorProject => ({
   ...project,
   media: project.media.map((asset) => {
     if (asset.url && asset.url.startsWith('blob:')) return asset
-    return { ...asset, url: URL.createObjectURL(asset.blob) }
+    return asset.blob instanceof Blob
+      ? { ...asset, url: URL.createObjectURL(asset.blob) }
+      : { ...asset, url: undefined }
   }),
 })
 
@@ -226,6 +229,8 @@ function App() {
   const exportCancelTokenRef = useRef<{ cancelled: boolean }>({ cancelled: false })
   const exportRecorderRef = useRef<MediaRecorder | null>(null)
   const persistRevisionRef = useRef(0)
+  const projectRevisionRef = useRef(0)
+  const mediaUrlsRef = useRef(new Set<string>())
   const [zoom, setZoom] = useState(54)
   const [saveState, setSaveState] = useState<'saved' | 'saving' | 'error'>('saved')
   const [message, setMessage] = useState('')
@@ -346,18 +351,23 @@ function App() {
 
   const persist = useCallback(async (current: EditorProject) => {
     const revision = ++persistRevisionRef.current
-    try {
-      setSaveState('saving')
-      const saved = { ...current, updatedAt: Date.now() }
-      await saveProject(saved)
-      if (revision !== persistRevisionRef.current) return
-      setSaveState('saved')
-      setProjects((previous) => [saved, ...previous.filter((item) => item.id !== saved.id)])
-    } catch {
-      if (revision !== persistRevisionRef.current) return
-      setSaveState('error')
-      report('Could not save this project. Check that browser storage is available.')
+    setSaveState('saving')
+    const saved = { ...current, updatedAt: Date.now(), storageRevision: revision }
+    let lastError: unknown
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        await saveProject(saved)
+        if (revision !== persistRevisionRef.current) return
+        setSaveState('saved')
+        setProjects((previous) => [saved, ...previous.filter((item) => item.id !== saved.id)])
+        return
+      } catch (error) {
+        lastError = error
+      }
     }
+    if (revision !== persistRevisionRef.current) return
+    setSaveState('error')
+    report(`Save failed: ${getStorageErrorMessage(lastError)} Your edits remain in this open tab; export a backup.`)
   }, [report])
 
   useEffect(() => {
@@ -373,20 +383,59 @@ function App() {
         media: item.media.map((asset) => ({ ...asset, duration: isFinitePositive(asset.duration) ? asset.duration : 0 })),
         ...dimensionsForAspect(item.settings?.aspectRatio ?? '16:9'),
       })).map(restoreMediaUrls)
+      if (loaded.length !== normalized.length) {
+        report('Some project records could not be recovered. Valid projects were left untouched.')
+      }
+      normalized.forEach((item) => {
+        const missingMedia = item.media.filter((asset) => !(asset.blob instanceof Blob)).length
+        if (missingMedia) report(`"${item.name}" has ${missingMedia} missing media file${missingMedia === 1 ? '' : 's'}. The project structure was kept; export a backup if it is complete elsewhere.`)
+        item.media.forEach((asset) => {
+          if (asset.url) mediaUrlsRef.current.add(asset.url)
+        })
+      })
       setProjects(normalized.sort((a, b) => b.updatedAt - a.updatedAt))
       if (normalized.length && screenRef.current === 'home') {
         const latest = normalized.sort((a, b) => b.updatedAt - a.updatedAt)[0]
         latest.fonts.forEach((font) => void registerFont(font).catch(() => report(`Could not load font: ${font.name}`)))
         setProject(restoreMediaUrls(latest))
       }
-    }).catch(() => report('Local project storage is unavailable in this browser session.'))
+    }).catch((error: unknown) => report(`Could not load projects: ${getStorageErrorMessage(error)} Existing browser data was not deleted.`))
   }, [report])
 
   useEffect(() => {
     if (screen !== 'editor') return
-    const timeout = window.setTimeout(() => void persist(project), 800)
+    projectRevisionRef.current += 1
+    const timeout = window.setTimeout(() => void persist(project), 650)
     return () => window.clearTimeout(timeout)
   }, [project, screen, persist])
+
+  useEffect(() => {
+    if (screen !== 'editor') return
+    const flush = () => void persist(project)
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') flush()
+    }
+    window.addEventListener('pagehide', flush)
+    window.addEventListener('beforeunload', flush)
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    return () => {
+      window.removeEventListener('pagehide', flush)
+      window.removeEventListener('beforeunload', flush)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+    }
+  }, [project, screen, persist])
+
+  useEffect(() => () => {
+    mediaUrlsRef.current.forEach((url) => URL.revokeObjectURL(url))
+    mediaUrlsRef.current.clear()
+  }, [])
+
+  useEffect(() => {
+    if (!navigator.storage?.persist) return
+    void navigator.storage.persist().catch(() => {
+      report('Browser storage persistence could not be requested. Export backups regularly.')
+    })
+  }, [report])
 
   useEffect(() => {
     const activeIds = new Set(activeVisualClips.map((clip) => clip.id))
@@ -1425,6 +1474,9 @@ function App() {
       clips: item.clips.map((clip) => normalizeOverlayClip({ ...clip, duration: isFinitePositive(clip.duration) ? clip.duration : 0.1, speed: isFinitePositive(clip.speed) ? clip.speed : 1 })),
       settings: { ...(item.settings ?? {}), aspectRatio: item.settings?.aspectRatio ?? '16:9', brightness: item.settings?.brightness ?? 100, contrast: item.settings?.contrast ?? 100, saturation: item.settings?.saturation ?? 100, blur: item.settings?.blur ?? 0, filterPreset: item.settings?.filterPreset ?? 'none', filterIntensity: item.settings?.filterIntensity ?? 100 },
     })
+    recovered.media.forEach((asset) => {
+      if (asset.url) mediaUrlsRef.current.add(asset.url)
+    })
     recovered.fonts.forEach((font) => void registerFont(font).catch(() => report(`Could not load font: ${font.name}`)))
     setProject(recovered)
     setCopiedClips(null)
@@ -1517,7 +1569,10 @@ function App() {
     const used = project.clips.some((clip) => clip.mediaId === assetId)
     if (used) { report('This media is used on the timeline. Remove its clips before removing the source.'); return }
     const asset = project.media.find((item) => item.id === assetId)
-    if (asset?.url) URL.revokeObjectURL(asset.url)
+    if (asset?.url) {
+      URL.revokeObjectURL(asset.url)
+      mediaUrlsRef.current.delete(asset.url)
+    }
     setProject((previous) => ({ ...previous, media: previous.media.filter((asset) => asset.id !== assetId) }))
   }
 
@@ -1844,13 +1899,17 @@ function App() {
       const fonts = await Promise.all((project.fonts ?? []).map(async (font) => ({
         ...font, blob: undefined, data: await imageAsDataUrl(font.blob),
       })))
-      const data = JSON.stringify({ ...project, media, fonts }, null, 2)
+      const data = JSON.stringify({ schemaVersion: 2, format: 'frameforge-project', ...project, media, fonts }, null, 2)
       const link = document.createElement('a')
       link.href = URL.createObjectURL(new Blob([data], { type: 'application/json' }))
       link.download = `${project.name.replace(/[^\w-]+/g, '-') || 'project'}.frameforge.json`
       link.click()
-      URL.revokeObjectURL(link.href)
-    } catch { report('Project backup failed. The browser may not have enough memory for the media files.') }
+      window.setTimeout(() => URL.revokeObjectURL(link.href), 30_000)
+    } catch (error) {
+      report(error instanceof Error
+        ? `Project backup failed: ${error.message}`
+        : 'Project backup failed. The browser may not have enough memory for the media files.')
+    }
   }
 
   const importProjectFile = async (file: File) => {
