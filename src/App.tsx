@@ -16,6 +16,7 @@ import { deleteProject, loadProjects, saveProject } from './storage'
 import { validateEffectPack } from './effect-packs'
 import EffectCover from './EffectCover'
 import { convertVideoToMp4 } from './video-conversion'
+import { isFinitePositive, sourceConsumedAt } from './duration'
 
 type WorkspaceTab = 'Media' | 'Audio' | 'Text' | 'Stickers' | 'Effects' | 'Transitions' | 'Filters' | 'Enhance'
 type HistoryEntry = {
@@ -86,6 +87,14 @@ const dimensionsForAspect = (aspect: string, height = 1080) => {
   return { width: Math.round(outputHeight * ratioWidth / ratioHeight), height: outputHeight }
 }
 
+const restoreMediaUrls = (project: EditorProject): EditorProject => ({
+  ...project,
+  media: project.media.map((asset) => {
+    if (asset.url && asset.url.startsWith('blob:')) return asset
+    return { ...asset, url: URL.createObjectURL(asset.blob) }
+  }),
+})
+
 const readMetadata = (file: File, kind: MediaKind) => new Promise<{ duration: number; width: number; height: number }>((resolve) => {
   if (kind === 'image') {
     const image = new Image()
@@ -104,18 +113,30 @@ const readMetadata = (file: File, kind: MediaKind) => new Promise<{ duration: nu
   const media = document.createElement(kind === 'audio' ? 'audio' : 'video')
   media.preload = 'metadata'
   const url = URL.createObjectURL(file)
+  let settled = false
   const release = () => {
+    if (settled) return
+    settled = true
     URL.revokeObjectURL(url)
     media.removeAttribute('src')
     media.load()
   }
-  media.onloadedmetadata = () => {
-    resolve({ duration: Number.isFinite(media.duration) ? media.duration : 0, width: 'videoWidth' in media ? media.videoWidth : 0, height: 'videoHeight' in media ? media.videoHeight : 0 })
-    release()
-  }
-  media.onerror = () => {
+  const timeout = window.setTimeout(() => {
     resolve({ duration: 0, width: 0, height: 0 })
     release()
+  }, 15_000)
+  const finish = (metadata: { duration: number; width: number; height: number }) => {
+    window.clearTimeout(timeout)
+    if (settled) return
+    resolve(metadata)
+    release()
+  }
+  media.onloadedmetadata = () => {
+    finish({ duration: Number.isFinite(media.duration) ? media.duration : 0, width: 'videoWidth' in media ? media.videoWidth : 0, height: 'videoHeight' in media ? media.videoHeight : 0 })
+  }
+  media.onerror = () => {
+    window.clearTimeout(timeout)
+    finish({ duration: 0, width: 0, height: 0 })
   }
   media.src = url
 })
@@ -138,7 +159,7 @@ const integrateSpeed = (ramp: SpeedRamp, clipTime: number): number => {
   let acc = 0
   let prevT = 0
   let prevS = ramp.points[0]?.speed ?? 1
-  for (const point of ramp.points) {
+  for (const point of [...ramp.points].sort((a, b) => a.time - b.time)) {
     const t = Math.min(point.time, clipTime)
     if (t <= prevT) continue
     acc += prevS * (t - prevT)
@@ -203,6 +224,8 @@ function App() {
   const [selectedKeyframeProperty, setSelectedKeyframeProperty] = useState<AnimatableProperty | null>(null)
   const [exportCancelRequested, setExportCancelRequested] = useState(false)
   const exportCancelTokenRef = useRef<{ cancelled: boolean }>({ cancelled: false })
+  const exportRecorderRef = useRef<MediaRecorder | null>(null)
+  const persistRevisionRef = useRef(0)
   const [zoom, setZoom] = useState(54)
   const [saveState, setSaveState] = useState<'saved' | 'saving' | 'error'>('saved')
   const [message, setMessage] = useState('')
@@ -322,13 +345,16 @@ function App() {
   }, [])
 
   const persist = useCallback(async (current: EditorProject) => {
+    const revision = ++persistRevisionRef.current
     try {
       setSaveState('saving')
       const saved = { ...current, updatedAt: Date.now() }
       await saveProject(saved)
+      if (revision !== persistRevisionRef.current) return
       setSaveState('saved')
       setProjects((previous) => [saved, ...previous.filter((item) => item.id !== saved.id)])
     } catch {
+      if (revision !== persistRevisionRef.current) return
       setSaveState('error')
       report('Could not save this project. Check that browser storage is available.')
     }
@@ -339,17 +365,19 @@ function App() {
       const normalized = loaded.map((item) => ({
         ...item,
         fonts: item.fonts ?? [],
+        stickers: item.stickers ?? [],
         customFilterPresets: item.customFilterPresets ?? [],
         effectPacks: item.effectPacks ?? [],
         clips: item.clips.map((clip) => normalizeOverlayClip({ ...clip, filters: clip.filters ?? [] })),
-        settings: { ...item.settings, filterPreset: item.settings.filterPreset ?? 'none', filterIntensity: item.settings.filterIntensity ?? 100 },
-        ...dimensionsForAspect(item.settings.aspectRatio),
-      }))
+        settings: { ...(item.settings ?? {}), aspectRatio: item.settings?.aspectRatio ?? '16:9', brightness: item.settings?.brightness ?? 100, contrast: item.settings?.contrast ?? 100, saturation: item.settings?.saturation ?? 100, blur: item.settings?.blur ?? 0, filterPreset: item.settings?.filterPreset ?? 'none', filterIntensity: item.settings?.filterIntensity ?? 100 },
+        media: item.media.map((asset) => ({ ...asset, duration: isFinitePositive(asset.duration) ? asset.duration : 0 })),
+        ...dimensionsForAspect(item.settings?.aspectRatio ?? '16:9'),
+      })).map(restoreMediaUrls)
       setProjects(normalized.sort((a, b) => b.updatedAt - a.updatedAt))
       if (normalized.length && screenRef.current === 'home') {
         const latest = normalized.sort((a, b) => b.updatedAt - a.updatedAt)[0]
         latest.fonts.forEach((font) => void registerFont(font).catch(() => report(`Could not load font: ${font.name}`)))
-        setProject(latest)
+        setProject(restoreMediaUrls(latest))
       }
     }).catch(() => report('Local project storage is unavailable in this browser session.'))
   }, [report])
@@ -370,10 +398,10 @@ function App() {
       if (video.src !== asset.url) video.src = asset.url
       const heldFrame = !activeIds.has(clip.id)
       const clipTime = heldFrame ? Math.max(0, clip.duration - 1 / 30) : Math.max(0, playhead - clip.start)
-      const sourceTime = clip.inPoint + clipTime * clip.speed
+      const sourceTime = clip.inPoint + (clip.speedRamp?.enabled ? integrateSpeed(clip.speedRamp, clipTime) : clipTime * clip.speed)
       if (Number.isFinite(sourceTime) && Math.abs(video.currentTime - sourceTime) > 0.45) video.currentTime = Math.min(sourceTime, Math.max(0, video.duration || sourceTime))
       video.muted = clip.muted || heldFrame
-      video.playbackRate = Math.min(4, Math.max(0.25, clip.speed))
+      video.playbackRate = Math.min(4, Math.max(0.25, clip.speedRamp?.enabled ? evaluateSpeedAt(clip.speedRamp, clipTime) : clip.speed))
       if (playing && !heldFrame) void video.play().catch(() => undefined)
       else video.pause()
     }
@@ -389,10 +417,11 @@ function App() {
       if (!audio || !asset?.url) continue
       if (audio.src !== asset.url) audio.src = asset.url
       const inside = playhead >= clip.start && playhead < clipEnd(clip) && !clip.muted && !project.mutedTracks?.includes('audio')
-      const sourceTime = clip.inPoint + Math.max(0, playhead - clip.start) * clip.speed
+      const clipTime = Math.max(0, playhead - clip.start)
+      const sourceTime = clip.inPoint + (clip.speedRamp?.enabled ? integrateSpeed(clip.speedRamp, clipTime) : clipTime * clip.speed)
       if (inside && Math.abs(audio.currentTime - sourceTime) > 0.5) audio.currentTime = sourceTime
       audio.volume = Math.max(0, Math.min(1, audioGainAt(clip, playhead)))
-      audio.playbackRate = Math.min(4, Math.max(0.25, clip.speed))
+      audio.playbackRate = Math.min(4, Math.max(0.25, clip.speedRamp?.enabled ? evaluateSpeedAt(clip.speedRamp, clipTime) : clip.speed))
       if (playing && inside) void audio.play().catch(() => undefined)
       else audio.pause()
     }
@@ -745,12 +774,11 @@ function App() {
     if (!clip || !autoKeyframe || !selectedClip) { updateClip(id, patch); return }
     const playheadInside = playhead >= clip.start && playhead < clipEnd(clip)
     if (!playheadInside) { updateClip(id, patch); return }
-    const localTime = Math.max(0, Math.min(clip.duration, playhead - clip.start))
     let next = clip
     const animProps: AnimatableProperty[] = ['positionX', 'positionY', 'scale', 'opacity', 'volume']
     for (const prop of animProps) {
       if (patch[prop] !== undefined && patch[prop] !== staticPropertyValue(clip, prop)) {
-        next = addKeyframeToClip(next, prop, localTime, patch[prop] as number)
+        next = addKeyframeToClip(next, prop, playhead, patch[prop] as number)
       }
     }
     updateClip(id, { ...patch, ...(next.keyframes ? { keyframes: next.keyframes } : {}) })
@@ -941,7 +969,7 @@ function App() {
     const firstDuration = playhead - selectedClip.start
     const second: TimelineClip = {
       ...selectedClip, id: crypto.randomUUID(), start: playhead,
-      inPoint: selectedClip.inPoint + firstDuration * selectedClip.speed,
+      inPoint: selectedClip.inPoint + sourceConsumedAt(firstDuration, selectedClip.speed, selectedClip.speedRamp),
       duration: selectedClip.duration - firstDuration,
     }
     commitClips(project.clips.flatMap((clip) => clip.id === selectedClip.id
@@ -1007,7 +1035,7 @@ function App() {
         ...clip,
         id: crypto.randomUUID(),
         start: playhead,
-        inPoint: clip.inPoint + firstDuration * clip.speed,
+        inPoint: clip.inPoint + sourceConsumedAt(firstDuration, clip.speed, clip.speedRamp),
         duration: clip.duration - firstDuration,
       }
       rightHalves.push(second)
@@ -1025,7 +1053,7 @@ function App() {
     if (edge === 'start') {
       const cut = playhead - clip.start
       if (cut < 0.1 || cut >= clip.duration) { report('Place the playhead at least 0.1 seconds inside the selected clip.'); return }
-      updateClip(clip.id, { start: playhead, inPoint: clip.inPoint + cut * clip.speed, duration: clip.duration - cut })
+      updateClip(clip.id, { start: playhead, inPoint: clip.inPoint + sourceConsumedAt(cut, clip.speed, clip.speedRamp), duration: clip.duration - cut })
     } else {
       const newDuration = playhead - clip.start
       if (newDuration < 0.1 || newDuration >= clip.duration) { report('Place the playhead at least 0.1 seconds inside the selected clip.'); return }
@@ -1360,7 +1388,10 @@ function App() {
       updateClip(clip.id, { start }, false)
     } else if (drag.action === 'left') {
       const change = Math.max(-drag.start, Math.min(drag.duration - 0.1, delta))
-      updateClip(clip.id, { start: drag.start + change, duration: drag.duration - change, inPoint: Math.max(0, drag.inPoint + change * clip.speed) }, false)
+      const consumed = change >= 0
+        ? sourceConsumedAt(change, clip.speed, clip.speedRamp)
+        : -sourceConsumedAt(-change, clip.speed, clip.speedRamp)
+      updateClip(clip.id, { start: drag.start + change, duration: drag.duration - change, inPoint: Math.max(0, drag.inPoint + consumed) }, false)
     } else {
       updateClip(clip.id, { duration: Math.max(0.1, drag.duration + delta) }, false)
     }
@@ -1387,13 +1418,13 @@ function App() {
   const setProjectName = (name: string) => setProject((previous) => ({ ...previous, name }))
 
   const openProject = (item: EditorProject) => {
-    const recovered = {
+    const recovered = restoreMediaUrls({
       ...item,
       fonts: item.fonts ?? [],
-      clips: item.clips.map(normalizeOverlayClip),
-      settings: { ...item.settings, filterPreset: item.settings.filterPreset ?? 'none', filterIntensity: item.settings.filterIntensity ?? 100 },
-      media: item.media.map((asset) => ({ ...asset, url: URL.createObjectURL(asset.blob) })),
-    }
+      stickers: item.stickers ?? [],
+      clips: item.clips.map((clip) => normalizeOverlayClip({ ...clip, duration: isFinitePositive(clip.duration) ? clip.duration : 0.1, speed: isFinitePositive(clip.speed) ? clip.speed : 1 })),
+      settings: { ...(item.settings ?? {}), aspectRatio: item.settings?.aspectRatio ?? '16:9', brightness: item.settings?.brightness ?? 100, contrast: item.settings?.contrast ?? 100, saturation: item.settings?.saturation ?? 100, blur: item.settings?.blur ?? 0, filterPreset: item.settings?.filterPreset ?? 'none', filterIntensity: item.settings?.filterIntensity ?? 100 },
+    })
     recovered.fonts.forEach((font) => void registerFont(font).catch(() => report(`Could not load font: ${font.name}`)))
     setProject(recovered)
     setCopiedClips(null)
@@ -1604,6 +1635,7 @@ function App() {
     if (audioElements.length || videoGainNodes.size > 0) stream.addTrack(audioDestination.stream.getAudioTracks()[0])
 
     const recorder = new MediaRecorder(stream, { mimeType, videoBitsPerSecond: videoBitrate, audioBitsPerSecond: exportAudioBitrate })
+    exportRecorderRef.current = recorder
     recorder.ondataavailable = (event) => { if (event.data.size) chunks.push(event.data) }
     const completed = new Promise<Blob>((resolve, reject) => {
       recorder.onstop = () => resolve(new Blob(chunks, { type: mimeType }))
@@ -1700,7 +1732,7 @@ function App() {
         const asset = project.media.find((item) => item.id === clip.mediaId)
         const image = stickerImages.get(clip.mediaId!) ?? (asset?.kind === 'image' ? images.get(asset.id) : null)!
         if (!image || !image.complete || image.naturalWidth === 0) continue
-        const animated = animatedClipSettings(clip, playhead)
+        const animated = animatedClipSettings(clip, time)
         const sourceWidth = image.naturalWidth
         const sourceHeight = image.naturalHeight
         const fitScale = Math.min(canvas.width / sourceWidth, canvas.height / sourceHeight)
@@ -1747,7 +1779,7 @@ function App() {
     const startAt = performance.now()
     const frame = () => {
       if (exportCancelTokenRef.current.cancelled) {
-        recorder.stop()
+        if (recorder.state === 'recording') recorder.stop()
         return
       }
       const time = Math.min(duration, (performance.now() - startAt) / 1000)
@@ -1760,7 +1792,8 @@ function App() {
         const inside = time >= clip.start && time < clipEnd(clip)
         const isMuted = clip.muted || project.mutedTracks?.includes('audio') || project.hiddenTracks?.includes('audio')
         if (inside && !isMuted) {
-          const target = clip.inPoint + (time - clip.start) * clip.speed
+          const clipTime = time - clip.start
+          const target = clip.inPoint + (clip.speedRamp?.enabled ? integrateSpeed(clip.speedRamp, clipTime) : clipTime * clip.speed)
           if (audio.paused) { audio.currentTime = target; void audio.play().catch(() => undefined) }
           else if (Math.abs(audio.currentTime - target) > 0.8) audio.currentTime = target
           audio.volume = Math.max(0, Math.min(1, audioGainAt(clip, time)))
@@ -1793,6 +1826,8 @@ function App() {
       audioElements.forEach((audio) => { audio.pause(); audio.src = '' })
       await audioContext.close()
       stream.getTracks().forEach((track) => track.stop())
+      videoElements.forEach((video) => { video.pause(); video.removeAttribute('src'); video.load() })
+      exportRecorderRef.current = null
       setExporting(false)
     }
   }
@@ -1800,6 +1835,7 @@ function App() {
   const cancelExport = () => {
     exportCancelTokenRef.current.cancelled = true
     setExportCancelRequested(true)
+    if (exportRecorderRef.current?.state === 'recording') exportRecorderRef.current.stop()
   }
 
   const exportProjectFile = async () => {
@@ -1841,8 +1877,13 @@ function App() {
         ...parsed,
         media,
         fonts,
-        clips: parsed.clips.map(normalizeOverlayClip),
-        settings: { ...parsed.settings, filterPreset: parsed.settings.filterPreset ?? 'none', filterIntensity: parsed.settings.filterIntensity ?? 100 },
+        stickers: parsed.stickers ?? [],
+        clips: parsed.clips.map((clip) => normalizeOverlayClip({
+          ...clip,
+          duration: isFinitePositive(clip.duration) ? clip.duration : 0.1,
+          speed: isFinitePositive(clip.speed) ? clip.speed : 1,
+        })),
+        settings: { ...(parsed.settings ?? {}), aspectRatio: parsed.settings?.aspectRatio ?? '16:9', brightness: parsed.settings?.brightness ?? 100, contrast: parsed.settings?.contrast ?? 100, saturation: parsed.settings?.saturation ?? 100, blur: parsed.settings?.blur ?? 0, filterPreset: parsed.settings?.filterPreset ?? 'none', filterIntensity: parsed.settings?.filterIntensity ?? 100 },
         updatedAt: Date.now(),
       }
       fonts.forEach((font) => void registerFont(font).catch(() => report(`Could not load font: ${font.name}`)))

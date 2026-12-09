@@ -25,7 +25,7 @@ const baseClip = (overrides = {}) => ({
   name: "Clip",
   start: 0,
   inPoint: 0,
-  duration: 5,/*/
+  duration: 5,
   speed: 1,
   volume: 1,
   muted: false,
