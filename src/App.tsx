@@ -10,7 +10,7 @@ import {
   MoveHorizontal, MoveDiagonal, Maximize, Minimize,
 } from 'lucide-react'
 import type { AppliedFilter, EditorProject, EffectPack, FilterCategory, FilterPreset, MediaAsset, MediaKind, ProjectFont, SpeedRamp, Sticker, StickerAsset, TimelineClip, TimelineTrack, TrackKind, TransitionKind } from './types'
-import { activeTransitionPairs, addKeyframeToClip, ANIMATABLE_PROPERTIES, applyCanvasTransition, audioGainAt, animatedClipSettings, clipEnd, createProject, DEFAULT_OVERLAY_LAYOUT, DEFAULT_TRACKS, drawFilterOverlays, drawTransitionOverlay, effectiveFilters, evaluateSpeedAt, filterCss, filterOverlayStyle, FILTER_CATEGORIES, FILTER_PRESETS, formatTime, keyframesForProperty, makeAppliedFilter, makeSpeedPoint, MARKER_COLORS, motionBlurOffsets, normalizeOverlayClip, projectDuration, removeKeyframeFromClip, staticPropertyValue, transitionStyle, transitionOverlayStyle, TRANSITION_CATEGORIES, TRANSITION_PRESET_BY_ID, TRANSITION_PRESETS, visualClipLayout, visualClipOrder } from './types'
+import { activeTransitionPairs, addKeyframeToClip, ANIMATABLE_PROPERTIES, applyCanvasTransition, audioGainAt, animatedClipSettings, clipBelongsToTimelineTrack, clipEnd, clampTimelineClipDuration, createProject, DEFAULT_OVERLAY_LAYOUT, DEFAULT_TRACKS, drawFilterOverlays, drawTransitionOverlay, effectiveFilters, evaluateSpeedAt, filterCss, filterOverlayStyle, FILTER_CATEGORIES, FILTER_PRESETS, formatTime, keyframesForProperty, makeAppliedFilter, makeSpeedPoint, MARKER_COLORS, motionBlurOffsets, normalizeOverlayClip, projectDuration, removeKeyframeFromClip, rollEdit, snapTimelineTime, splitTimelineClip, staticPropertyValue, trimTimelineClipLeft, trimTimelineClipRight, transitionStyle, transitionOverlayStyle, TRANSITION_CATEGORIES, TRANSITION_PRESET_BY_ID, TRANSITION_PRESETS, visualClipLayout, visualClipOrder } from './types'
 import type { AnimatableProperty, EasingType, StickerCategory, TimelineMarker } from './types'
 import { deleteProject, getStorageErrorMessage, loadProjectsWithRecovery, restoreProjectMediaUrls, saveProject } from './storage'
 import { validateEffectPack } from './effect-packs'
@@ -27,7 +27,7 @@ type HistoryEntry = {
   markers?: TimelineMarker[]
   tracks?: TimelineTrack[]
 }
-type TimelineContextMenu = { x: number; y: number; clipId?: string; track?: TrackKind; time?: number }
+type TimelineContextMenu = { x: number; y: number; clipId?: string; trackId?: string; track?: TrackKind; time?: number }
 type TimelineTool = 'select' | 'slip' | 'roll' | 'slide'
 
 const tabs: { name: WorkspaceTab; icon: typeof Film }[] = [
@@ -211,6 +211,7 @@ function App() {
   const [playing, setPlaying] = useState(false)
   const [snapEnabled, setSnapEnabled] = useState(true)
   const [snapSensitivity, setSnapSensitivity] = useState(0.14)
+  const [snapGuideTime, setSnapGuideTime] = useState<number | null>(null)
   const [activeTool, setActiveTool] = useState<TimelineTool>('select')
   const timelineTool = activeTool
   const setTimelineTool = setActiveTool
@@ -265,13 +266,19 @@ function App() {
   const clockRef = useRef<number | null>(null)
   const playStartRef = useRef<{ time: number; now: number }>({ time: 0, now: 0 })
   const lastClockPaintRef = useRef(0)
+  const dragFrameRef = useRef<number | null>(null)
+  const dragFinishFrameRef = useRef<number | null>(null)
   const shortcutsRef = useRef({
     undo: () => {}, redo: () => {}, save: () => {}, togglePlayback: () => {},
     remove: () => {}, split: () => {}, copy: () => {}, cut: () => {}, paste: () => {},
     addMarker: () => {}, previousMarker: () => {}, nextMarker: () => {},
     rippleDelete: () => {}, toggleLoop: () => {}, toggleShortcuts: () => {},
   })
-  const dragRef = useRef<{ clipId: string; action: 'move' | 'left' | 'right'; x: number; start: number; duration: number; inPoint: number; clips: TimelineClip[] } | null>(null)
+  const dragRef = useRef<{ clipId: string; action: 'move' | 'left' | 'right'; x: number; y: number; pointerX: number; pointerY: number; start: number; duration: number; inPoint: number; clips: TimelineClip[]; moved: boolean } | null>(null)
+  useEffect(() => () => {
+    if (dragFrameRef.current !== null) cancelAnimationFrame(dragFrameRef.current)
+    if (dragFinishFrameRef.current !== null) cancelAnimationFrame(dragFinishFrameRef.current)
+  }, [])
   const selectedClip = project.clips.find((clip) => clip.id === selectedId) ?? null
   const filterTargetClip = selectedClip && (selectedClip.track === 'video' || selectedClip.track === 'overlay') ? selectedClip : null
   const targetFilterStack = filterTargetClip?.filters ?? project.settings.filterStack ?? effectiveFilters(project.settings)
@@ -639,18 +646,19 @@ function App() {
     setImporting(false)
   }
 
-  const addAssetToTimeline = (asset: MediaAsset, target?: TrackKind, at?: number, overlayLayer?: number) => {
+  const addAssetToTimeline = (asset: MediaAsset, target?: TrackKind, at?: number, overlayLayer?: number, timelineTrackId?: string) => {
     const track = target ?? assetTrack(asset.kind)
     if ((asset.kind === 'audio' && track !== 'audio') || (asset.kind !== 'audio' && track !== 'video' && track !== 'overlay')) {
       report(asset.kind === 'audio' ? 'Audio media can only be added to an audio track.' : 'Video and image media can only be added to video or overlay tracks.')
       return
     }
-    const siblings = project.clips.filter((clip) => clip.track === track)
+    const siblings = project.clips.filter((clip) => clip.track === track
+      && (!timelineTrackId || clip.timelineTrackId === timelineTrackId || (!clip.timelineTrackId && track === 'overlay' && (clip.overlayLayer ?? 1) === (overlayLayer ?? 1))))
     const start = at ?? (track === 'overlay' ? playhead : siblings.reduce((end, clip) => Math.max(end, clipEnd(clip)), 0))
     const nextOverlayLayer = track === 'overlay'
       ? overlayLayer ?? Math.max(0, ...project.clips.filter((item) => item.track === 'overlay').map((item) => item.overlayLayer ?? 1)) + 1
       : undefined
-    const clip = makeClip(asset, start, track, nextOverlayLayer)
+    const clip = { ...makeClip(asset, start, track, nextOverlayLayer), timelineTrackId }
     commitClips([...project.clips, clip])
     setSelectedId(clip.id)
     setMultiSelectedClipIds([clip.id])
@@ -998,14 +1006,14 @@ function App() {
     if (!previous) return
     setFuture((items) => [historyEntry(), ...items])
     setHistory((items) => items.slice(0, -1))
-    setProject((item) => ({ ...item, clips: previous.clips, settings: previous.settings, customFilterPresets: previous.customFilterPresets ?? item.customFilterPresets, effectPacks: previous.effectPacks ?? item.effectPacks }))
+    setProject((item) => ({ ...item, clips: previous.clips, settings: previous.settings, customFilterPresets: previous.customFilterPresets ?? item.customFilterPresets, effectPacks: previous.effectPacks ?? item.effectPacks, markers: previous.markers ?? item.markers, tracks: previous.tracks ?? item.tracks }))
   }
   const redo = () => {
     const next = future[0]
     if (!next) return
     setHistory((items) => [...items, historyEntry()])
     setFuture((items) => items.slice(1))
-    setProject((item) => ({ ...item, clips: next.clips, settings: next.settings, customFilterPresets: next.customFilterPresets ?? item.customFilterPresets, effectPacks: next.effectPacks ?? item.effectPacks }))
+    setProject((item) => ({ ...item, clips: next.clips, settings: next.settings, customFilterPresets: next.customFilterPresets ?? item.customFilterPresets, effectPacks: next.effectPacks ?? item.effectPacks, markers: next.markers ?? item.markers, tracks: next.tracks ?? item.tracks }))
   }
 
   const splitSelected = () => {
@@ -1014,13 +1022,12 @@ function App() {
       return
     }
     const firstDuration = playhead - selectedClip.start
-    const second: TimelineClip = {
-      ...selectedClip, id: crypto.randomUUID(), start: playhead,
-      inPoint: selectedClip.inPoint + sourceConsumedAt(firstDuration, selectedClip.speed, selectedClip.speedRamp),
-      duration: selectedClip.duration - firstDuration,
-    }
+    const sourceOffset = sourceConsumedAt(firstDuration, selectedClip.speed, selectedClip.speedRamp)
+    const split = splitTimelineClip(selectedClip, playhead, sourceOffset)
+    if (!split) return
+    const [first, second] = split
     commitClips(project.clips.flatMap((clip) => clip.id === selectedClip.id
-      ? [{ ...clip, duration: firstDuration }, second] : [clip]))
+      ? [first, second] : [clip]))
     setSelectedId(second.id)
   }
 
@@ -1078,15 +1085,11 @@ function App() {
     const clips = project.clips.flatMap((clip) => {
       if (!splitIds.has(clip.id)) return [clip]
       const firstDuration = playhead - clip.start
-      const second: TimelineClip = {
-        ...clip,
-        id: crypto.randomUUID(),
-        start: playhead,
-        inPoint: clip.inPoint + sourceConsumedAt(firstDuration, clip.speed, clip.speedRamp),
-        duration: clip.duration - firstDuration,
-      }
-      rightHalves.push(second)
-      return [{ ...clip, duration: firstDuration }, second]
+      const split = splitTimelineClip(clip, playhead, sourceConsumedAt(firstDuration, clip.speed, clip.speedRamp))
+      if (!split) return [clip]
+      const [left, right] = split
+      rightHalves.push(right)
+      return [left, right]
     })
     commitClips(clips)
     setSelectedId(rightHalves[0]?.id ?? null)
@@ -1097,14 +1100,17 @@ function App() {
   const trimSelectedToPlayhead = (edge: 'start' | 'end') => {
     if (!selectedClip) { report('Select a clip to trim.'); return }
     const clip = selectedClip
+    const assetDuration = clip.mediaId
+      ? project.media.find((item) => item.id === clip.mediaId)?.duration
+      : undefined
     if (edge === 'start') {
       const cut = playhead - clip.start
       if (cut < 0.1 || cut >= clip.duration) { report('Place the playhead at least 0.1 seconds inside the selected clip.'); return }
-      updateClip(clip.id, { start: playhead, inPoint: clip.inPoint + sourceConsumedAt(cut, clip.speed, clip.speedRamp), duration: clip.duration - cut })
+      updateClip(clip.id, trimTimelineClipLeft(clip, playhead, assetDuration))
     } else {
       const newDuration = playhead - clip.start
       if (newDuration < 0.1 || newDuration >= clip.duration) { report('Place the playhead at least 0.1 seconds inside the selected clip.'); return }
-      updateClip(clip.id, { duration: newDuration })
+      updateClip(clip.id, trimTimelineClipRight(clip, newDuration, assetDuration))
     }
   }
 
@@ -1152,6 +1158,7 @@ function App() {
 
   const toggleTrackState = (track: 'video' | 'overlay' | 'text' | 'subtitle' | 'audio') => {
     const property = track === 'audio' ? 'mutedTracks' : 'hiddenTracks'
+    recordHistory()
     setProject((previous) => {
       const current = previous[property] ?? []
       return {
@@ -1174,6 +1181,7 @@ function App() {
       setTrackRenameValue('')
       return
     }
+    recordHistory()
     setProject((previous) => ({
       ...previous,
       tracks: (previous.tracks ?? DEFAULT_TRACKS).map((t) =>
@@ -1200,7 +1208,7 @@ function App() {
       video: '#b9f35a', audio: '#f1a552', text: '#64d9e9', overlay: '#aa8aff',
     }
     const newTrack: TimelineTrack = {
-      id: `track-${kind}-${Date.now()}`,
+      id: `track-${kind}-${crypto.randomUUID()}`,
       name,
       kind,
       locked: false,
@@ -1210,13 +1218,70 @@ function App() {
       color: colors[kind],
       ...(kind === 'overlay' ? { overlayLayer: Math.max(0, ...sameKind.map((t) => t.overlayLayer ?? 1)) + 1 } : {}),
     }
+    recordHistory()
     setProject((previous) => ({
       ...previous,
       tracks: [...(previous.tracks ?? DEFAULT_TRACKS), newTrack],
     }))
+    setTimelineContextMenu(null)
+  }
+
+  const removeTrack = (trackId: string) => {
+    const tracks = project.tracks ?? DEFAULT_TRACKS
+    const track = tracks.find((item) => item.id === trackId)
+    if (!track) return
+    if (tracks.filter((item) => item.id !== trackId).length === 0) {
+      report('At least one timeline track must remain.')
+      return
+    }
+    const clipsOnTrack = project.clips.filter((clip) => clipBelongsToTimelineTrack(clip, track, tracks))
+    if (clipsOnTrack.length) {
+      const fallback = tracks.find((item) => item.id !== trackId && item.kind === track.kind)
+      if (!fallback) {
+        report(`Cannot remove "${track.name}" because it contains clips and no alternate ${track.kind} track exists.`)
+        return
+      }
+      if (!window.confirm(`Move ${clipsOnTrack.length} clip${clipsOnTrack.length === 1 ? '' : 's'} from "${track.name}" to "${fallback.name}" and remove the track?`)) return
+      recordHistory()
+      setProject((previous) => ({
+        ...previous,
+        tracks: (previous.tracks ?? DEFAULT_TRACKS).filter((item) => item.id !== trackId),
+        clips: previous.clips.map((clip) => {
+          if (!clipBelongsToTimelineTrack(clip, track, tracks)) return clip
+          return track.kind === 'overlay'
+            ? { ...clip, timelineTrackId: fallback.id, overlayLayer: fallback.overlayLayer ?? 1 }
+            : { ...clip, track: fallback.kind as TrackKind, timelineTrackId: fallback.id }
+        }),
+      }))
+    } else {
+      recordHistory()
+      setProject((previous) => ({
+        ...previous,
+        tracks: (previous.tracks ?? DEFAULT_TRACKS).filter((item) => item.id !== trackId),
+      }))
+    }
+    setTimelineContextMenu(null)
+  }
+
+  const moveTrack = (trackId: string, direction: -1 | 1) => {
+    const tracks = project.tracks ?? DEFAULT_TRACKS
+    const index = tracks.findIndex((item) => item.id === trackId)
+    const target = index + direction
+    if (index < 0 || target < 0 || target >= tracks.length) return
+    recordHistory()
+    setProject((previous) => {
+      const ordered = [...(previous.tracks ?? DEFAULT_TRACKS)]
+      const currentIndex = ordered.findIndex((item) => item.id === trackId)
+      const nextIndex = currentIndex + direction
+      if (currentIndex < 0 || nextIndex < 0 || nextIndex >= ordered.length) return previous
+      ;[ordered[currentIndex], ordered[nextIndex]] = [ordered[nextIndex], ordered[currentIndex]]
+      return { ...previous, tracks: ordered }
+    })
+    setTimelineContextMenu(null)
   }
 
   const toggleTrackLock = (trackId: string) => {
+    recordHistory()
     setProject((previous) => ({
       ...previous,
       tracks: (previous.tracks ?? DEFAULT_TRACKS).map((t) => t.id === trackId ? { ...t, locked: !t.locked } : t),
@@ -1224,6 +1289,7 @@ function App() {
   }
 
   const toggleTrackSolo = (trackId: string) => {
+    recordHistory()
     setProject((previous) => {
       const tracks = previous.tracks ?? DEFAULT_TRACKS
       const track = tracks.find((t) => t.id === trackId)
@@ -1241,8 +1307,33 @@ function App() {
 
   const fitTimeline = () => {
     const available = timelineRef.current?.clientWidth ?? 850
-    setZoom(Math.max(MIN_TIMELINE_ZOOM, Math.min(MAX_TIMELINE_ZOOM, available / Math.max(1, duration + 2))))
-    if (timelineRef.current) timelineRef.current.scrollLeft = 0
+    const next = Math.max(MIN_TIMELINE_ZOOM, Math.min(MAX_TIMELINE_ZOOM, available / Math.max(1, duration + 2)))
+    setZoom(next)
+    const viewport = timelineRef.current
+    if (viewport) {
+      viewport.scrollLeft = Math.max(0, playhead * next - viewport.clientWidth / 2)
+    }
+  }
+
+  const zoomTimelineAtPlayhead = (direction: -1 | 1) => {
+    const next = changeTimelineZoom(zoom, direction)
+    const viewport = timelineRef.current
+    if (viewport) {
+      const left = viewport.scrollLeft
+      const anchorOffset = playhead * zoom - left
+      viewport.scrollLeft = Math.max(0, playhead * next - anchorOffset)
+    }
+    setZoom(next)
+  }
+
+  const setTimelineZoomFromRange = (next: number) => {
+    const viewport = timelineRef.current
+    if (viewport) {
+      const left = viewport.scrollLeft
+      const anchorOffset = playhead * zoom - left
+      viewport.scrollLeft = Math.max(0, playhead * next - anchorOffset)
+    }
+    setZoom(next)
   }
 
   const seekTimeline = (time: number) => {
@@ -1332,12 +1423,12 @@ function App() {
     setTimelineContextMenu({ x: event.clientX, y: event.clientY, clipId: clip.id, track: clip.track, time: playhead })
   }
 
-  const openLaneContextMenu = (event: ReactMouseEvent<HTMLDivElement>, track: TrackKind) => {
+  const openLaneContextMenu = (event: ReactMouseEvent<HTMLDivElement>, track: TrackKind, trackId?: string) => {
     event.preventDefault()
     event.stopPropagation()
     const bounds = event.currentTarget.getBoundingClientRect()
     const time = Math.max(0, (event.clientX - bounds.left + (timelineRef.current?.scrollLeft ?? 0)) / zoom)
-    setTimelineContextMenu({ x: event.clientX, y: event.clientY, track, time })
+    setTimelineContextMenu({ x: event.clientX, y: event.clientY, track, trackId, time })
   }
 
   const moveSelectedToOverlay = (clipId: string) => {
@@ -1387,66 +1478,182 @@ function App() {
     if (event.button !== 0) return
     event.stopPropagation()
     event.currentTarget.setPointerCapture(event.pointerId)
-    dragRef.current = { clipId: clip.id, action, x: event.clientX, start: clip.start, duration: clip.duration, inPoint: clip.inPoint, clips: project.clips }
+    dragRef.current = { clipId: clip.id, action, x: event.clientX, y: event.clientY, pointerX: event.clientX, pointerY: event.clientY, start: clip.start, duration: clip.duration, inPoint: clip.inPoint, clips: project.clips, moved: false }
   }
 
   const moveClipDrag = (event: ReactPointerEvent<HTMLDivElement>) => {
     const drag = dragRef.current
     if (!drag) return
-    const delta = (event.clientX - drag.x) / zoom
-    const clip = project.clips.find((item) => item.id === drag.clipId)
-    if (!clip) return
-    if (drag.action === 'move') {
-      if (timelineTool === 'slip') {
-        const change = Math.max(-drag.inPoint, Math.min(Math.max(0, (assetDuration(clip) ?? Infinity) - drag.inPoint - drag.duration * clip.speed), delta * clip.speed))
-        updateClip(clip.id, { inPoint: Math.max(0, drag.inPoint + change) }, false)
-        return
-      }
-      if (timelineTool === 'slide') {
-        // Keep neighbours' edit points fixed: the clip moves and adjacent clips stretch to close the gaps.
-        const sortedSameTrack = project.clips.filter((item) => item.track === clip.track && item.id !== clip.id).sort((a, b) => a.start - b.start)
-        const previous = [...sortedSameTrack].reverse().find((item) => clipEnd(item) <= drag.start + 0.001)
-        const next = sortedSameTrack.find((item) => item.start >= drag.start + drag.duration - 0.001)
-        let start = Math.max(0, drag.start + delta)
-        if (snapEnabled) {
-          const points = project.clips.filter((item) => item.id !== clip.id).flatMap((item) => [item.start, clipEnd(item)])
-          points.push(playhead)
-          const candidates = points.flatMap((point) => [point, point - drag.duration])
-          const nearest = candidates.reduce((best, candidate) => Math.abs(candidate - start) < Math.abs(best - start) ? candidate : best, start)
-          if (Math.abs(nearest - start) < snapSensitivity) start = Math.max(0, nearest)
+    drag.pointerX = event.clientX
+    drag.pointerY = event.clientY
+    if (Math.abs(event.clientX - drag.x) < 4 && Math.abs(event.clientY - drag.y) < 4) return
+    drag.moved = true
+    if (dragFrameRef.current !== null) return
+    dragFrameRef.current = requestAnimationFrame(() => {
+      dragFrameRef.current = null
+      const currentDrag = dragRef.current
+      if (!currentDrag) return
+      const clip = project.clips.find((item) => item.id === currentDrag.clipId)
+      if (!clip) return
+      currentDrag.moved = true
+      const delta = (currentDrag.pointerX - currentDrag.x) / zoom
+      const sourceDuration = assetDuration(clip)
+      if (currentDrag.action === 'move') {
+        if (timelineTool === 'roll') {
+          const sorted = project.clips
+            .filter((item) => item.track === clip.track && item.id !== clip.id)
+            .sort((a, b) => a.start - b.start)
+          const previous = [...sorted].reverse().find((item) => clipEnd(item) <= clip.start + 0.001)
+            ?? sorted.find((item) => clipEnd(item) <= clip.start + 0.001)
+          const next = sorted.find((item) => item.start >= clip.start)
+          if (previous && next) {
+            const rawBoundary = Math.max(previous.start + 0.1, Math.min(clipEnd(next) - 0.1, clip.start + delta))
+            const snapped = snapTimelineTime(rawBoundary, [previous, next], playhead, snapEnabled, snapSensitivity, 0)
+            setSnapGuideTime(snapped.guideTime)
+            const [rolledPrevious, rolledNext] = rollEdit(previous, next, snapped.time)
+            updateClip(previous.id, { duration: rolledPrevious.duration, inPoint: rolledPrevious.inPoint }, false)
+            updateClip(next.id, { start: rolledNext.start, duration: rolledNext.duration, inPoint: rolledNext.inPoint }, false)
+          }
+          return
         }
-        const newStart = Math.max(previous ? clipEnd(previous) : 0, start)
-        const leftGap = newStart - (previous ? clipEnd(previous) : 0)
-        const rightGap = next ? next.start - (newStart + drag.duration) : 0
-        if (previous) updateClip(previous.id, { start: newStart - leftGap - previous.duration }, false)
-        if (next) updateClip(next.id, { start: newStart + drag.duration + rightGap }, false)
-        updateClip(clip.id, { start: newStart }, false)
-        return
+        if (timelineTool === 'slip') {
+          const remainingSource = sourceDuration == null ? Infinity : Math.max(0, sourceDuration - currentDrag.inPoint)
+          const sourceChange = delta * clip.speed
+          const change = Math.max(-currentDrag.inPoint, Math.min(remainingSource - currentDrag.duration * clip.speed, sourceChange))
+          updateClip(clip.id, { inPoint: Math.max(0, currentDrag.inPoint + change) }, false)
+          setSnapGuideTime(null)
+          return
+        }
+        if (timelineTool === 'slide') {
+          const sortedSameTrack = project.clips.filter((item) => item.track === clip.track && item.id !== clip.id).sort((a, b) => a.start - b.start)
+          const previous = [...sortedSameTrack].reverse().find((item) => clipEnd(item) <= currentDrag.start + 0.001)
+          const next = sortedSameTrack.find((item) => item.start >= currentDrag.start + currentDrag.duration - 0.001)
+          const rawStart = Math.max(0, currentDrag.start + delta)
+          const snapped = snapEnabled
+            ? snapTimelineTime(rawStart, project.clips.filter((item) => item.id !== clip.id), playhead, true, snapSensitivity, 0)
+            : { time: rawStart, guideTime: null }
+          setSnapGuideTime(snapped.guideTime)
+          const newStart = Math.max(previous ? clipEnd(previous) : 0, snapped.time)
+          if (previous) updateClip(previous.id, { duration: Math.max(0.1, newStart - previous.start) }, false)
+          if (next) updateClip(next.id, { start: newStart + currentDrag.duration }, false)
+          updateClip(clip.id, { start: newStart }, false)
+          return
+        }
+        const rawStart = Math.max(0, currentDrag.start + delta)
+        const snapped = snapTimelineTime(
+          rawStart,
+          project.clips.filter((item) => item.id !== clip.id),
+          playhead,
+          snapEnabled,
+          snapSensitivity,
+          drag.duration,
+        )
+        setSnapGuideTime(snapped.guideTime)
+        let patch: Partial<TimelineClip> = { start: snapped.time }
+
+        const targetLane = document.elementFromPoint(currentDrag.pointerX, currentDrag.pointerY)?.closest('.track-lane') as HTMLElement | null
+        const trackId = targetLane?.dataset.trackId
+        if (trackId) {
+          const targetTrack = (project.tracks ?? DEFAULT_TRACKS).find((track) => track.id === trackId)
+          if (targetTrack?.locked) {
+            report('That track is locked.')
+          } else if (targetTrack) {
+            const clipAsset = clip.mediaId ? project.media.find((item) => item.id === clip.mediaId) : undefined
+            const compatible = clipAsset
+              ? clipAsset.kind === 'audio'
+                ? targetTrack.kind === 'audio'
+                : targetTrack.kind === 'video' || targetTrack.kind === 'overlay'
+              : targetTrack.kind === 'text' || targetTrack.kind === 'subtitle'
+            if (!compatible) {
+              report('That clip cannot be assigned to this track type.')
+              return
+            }
+            patch = {
+              ...patch,
+              track: targetTrack.kind as TrackKind,
+              timelineTrackId: targetTrack.id,
+              ...(targetTrack.kind === 'overlay'
+                ? {
+                    overlayLayer: targetTrack.overlayLayer ?? 1,
+                    overlayLayoutConfigured: true,
+                    ...(clip.track !== 'overlay' && (clip.positionX ?? 0) === 0 && (clip.positionY ?? 0) === 0 && (clip.scale ?? 100) === 100
+                      ? { ...DEFAULT_OVERLAY_LAYOUT, opacity: clip.opacity ?? DEFAULT_OVERLAY_LAYOUT.opacity }
+                      : {}),
+                  }
+                : targetTrack.kind === 'video'
+                  ? { overlayLayer: undefined, overlayLayoutConfigured: undefined }
+                  : {}),
+            }
+          }
+        }
+        updateClip(clip.id, patch, false)
+      } else if (currentDrag.action === 'left') {
+        const change = Math.max(-currentDrag.start, Math.min(currentDrag.duration - 0.1, delta))
+        const trimmed = trimTimelineClipLeft(
+          { ...clip, start: currentDrag.start, duration: currentDrag.duration, inPoint: currentDrag.inPoint },
+          currentDrag.start + change,
+          sourceDuration,
+        )
+        const snapped = snapTimelineTime(trimmed.start, project.clips.filter((item) => item.id !== clip.id), playhead, snapEnabled, snapSensitivity, 0)
+        setSnapGuideTime(snapped.guideTime)
+        if (snapped.guideTime !== null) {
+          const snappedStart = snapped.time
+          const snapTrimmed = trimTimelineClipLeft(
+            { ...clip, start: currentDrag.start, duration: currentDrag.duration, inPoint: currentDrag.inPoint },
+            snappedStart,
+            sourceDuration,
+          )
+          updateClip(clip.id, snapTrimmed, false)
+        } else {
+          updateClip(clip.id, trimmed, false)
+        }
+      } else {
+        const requestedDuration = currentDrag.duration + delta
+        const trimmed = trimTimelineClipRight(
+          { ...clip, duration: currentDrag.duration, inPoint: currentDrag.inPoint },
+          requestedDuration,
+          sourceDuration,
+        )
+        const snappedEnd = snapTimelineTime(
+          clip.start + trimmed.duration,
+          project.clips.filter((item) => item.id !== clip.id),
+          playhead,
+          snapEnabled,
+          snapSensitivity,
+          0,
+        )
+        setSnapGuideTime(snappedEnd.guideTime)
+        updateClip(clip.id, {
+          duration: snappedEnd.guideTime === null
+            ? trimmed.duration
+            : clampTimelineClipDuration(clip, snappedEnd.time - clip.start, sourceDuration),
+        }, false)
       }
-      let start = Math.max(0, drag.start + delta)
-      if (snapEnabled) {
-        const points = project.clips.filter((item) => item.id !== clip.id).flatMap((item) => [item.start, clipEnd(item)])
-        points.push(playhead)
-        const candidates = points.flatMap((point) => [point, point - clip.duration])
-        const nearest = candidates.reduce((best, candidate) =>
-          Math.abs(candidate - start) < Math.abs(best - start) ? candidate : best, start)
-        if (Math.abs(nearest - start) < snapSensitivity) start = Math.max(0, nearest)
-      }
-      updateClip(clip.id, { start }, false)
-    } else if (drag.action === 'left') {
-      const change = Math.max(-drag.start, Math.min(drag.duration - 0.1, delta))
-      const consumed = change >= 0
-        ? sourceConsumedAt(change, clip.speed, clip.speedRamp)
-        : -sourceConsumedAt(-change, clip.speed, clip.speedRamp)
-      updateClip(clip.id, { start: drag.start + change, duration: drag.duration - change, inPoint: Math.max(0, drag.inPoint + consumed) }, false)
-    } else {
-      updateClip(clip.id, { duration: Math.max(0.1, drag.duration + delta) }, false)
-    }
+    })
   }
 
-  const finishClipDrag = () => {
-    if (dragRef.current) {
-      const before = dragRef.current.clips
+  const finishClipDrag = (event?: ReactPointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current
+    if (!drag) return
+    if (event) {
+      drag.pointerX = event.clientX
+      drag.pointerY = event.clientY
+      if (Math.abs(event.clientX - drag.x) >= 4 || Math.abs(event.clientY - drag.y) >= 4) {
+        drag.moved = true
+        if (dragFrameRef.current === null) moveClipDrag(event)
+      }
+    }
+    if (dragFrameRef.current !== null) {
+      if (dragFinishFrameRef.current !== null) cancelAnimationFrame(dragFinishFrameRef.current)
+      dragFinishFrameRef.current = requestAnimationFrame(() => {
+        dragFinishFrameRef.current = null
+        finishClipDrag()
+      })
+      return
+    }
+    setSnapGuideTime(null)
+    if (drag.moved) {
+      const before = drag.clips
       setHistory((items) => [...items.slice(-79), { ...historyEntry(), clips: before }])
       setFuture([])
     }
@@ -2310,7 +2517,7 @@ function App() {
                   <button className="button subtle cut-sticker-btn" onClick={() => splitSelected()}><Scissors size={13} /> Cut at playhead</button>
                 </>}
               </>}
-              <div className="field-row"><label className="field-label">Position (s)<input type="number" min="0" step="0.1" value={selectedClip.start.toFixed(2)} onChange={(event) => updateClip(selectedClip.id, { start: Math.max(0, Number(event.target.value)) })} /></label><label className="field-label">Duration (s)<input type="number" min="0.1" step="0.1" value={selectedClip.duration.toFixed(2)} onChange={(event) => updateClip(selectedClip.id, { duration: Math.max(0.1, Number(event.target.value)) })} /></label></div>
+              <div className="field-row"><label className="field-label">Position (s)<input type="number" min="0" step="0.1" value={selectedClip.start.toFixed(2)} onChange={(event) => updateClip(selectedClip.id, trimTimelineClipLeft(selectedClip, Number(event.target.value), selectedClip.mediaId ? project.media.find((item) => item.id === selectedClip.mediaId)?.duration : undefined))} /></label><label className="field-label">Duration (s)<input type="number" min="0.1" step="0.1" value={selectedClip.duration.toFixed(2)} onChange={(event) => updateClip(selectedClip.id, trimTimelineClipRight(selectedClip, Number(event.target.value), selectedClip.mediaId ? project.media.find((item) => item.id === selectedClip.mediaId)?.duration : undefined))} /></label></div>
               <div className="inspector-section keyframe-section">
                 <div className="section-title"><span>ANIMATION · KEYFRAMES</span><div className="keyframe-actions"><label className="toggle-row" style={{ margin: 0, fontSize: 9 }}><input type="checkbox" checked={autoKeyframe} onChange={(event) => setAutoKeyframe(event.target.checked)} /> <span style={{ marginLeft: 4 }}>Auto keyframe</span></label><button className="small-icon-button" title="Clear all keyframes on this clip" aria-label="Clear all keyframes" onClick={() => updateClip(selectedClip.id, { keyframes: { properties: {} } })}><X size={13} /></button></div></div>
                 <p className="library-copy keyframe-hint">Move the playhead inside the clip, then add a keyframe. Property changes between keyframes animate automatically in preview and export.</p>
@@ -2395,9 +2602,9 @@ function App() {
             <button className="tool-button" title="Fit timeline to project" aria-label="Fit timeline" onClick={fitTimeline}><Maximize2 size={14} /></button>
             <button className="tool-button" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts" onClick={() => setShortcutsOpen(true)}><CircleHelp size={15} /></button>
             <span className="toolbar-divider" />
-            <button className="tool-button" title="Zoom out" aria-label="Zoom out" onClick={() => setZoom((value) => changeTimelineZoom(value, -1))}><ZoomOut size={15} /></button>
-            <input className="zoom-range" type="range" min={MIN_TIMELINE_ZOOM} max={MAX_TIMELINE_ZOOM} value={zoom} onChange={(event) => setZoom(Number(event.target.value))} aria-label="Timeline zoom" />
-            <button className="tool-button" title="Zoom in" aria-label="Zoom in" onClick={() => setZoom((value) => changeTimelineZoom(value, 1))}><ZoomIn size={15} /></button>
+            <button className="tool-button" title="Zoom out" aria-label="Zoom out" onClick={() => zoomTimelineAtPlayhead(-1)}><ZoomOut size={15} /></button>
+            <input className="zoom-range" type="range" min={MIN_TIMELINE_ZOOM} max={MAX_TIMELINE_ZOOM} value={zoom} onChange={(event) => setTimelineZoomFromRange(Number(event.target.value))} aria-label="Timeline zoom" />
+            <button className="tool-button" title="Zoom in" aria-label="Zoom in" onClick={() => zoomTimelineAtPlayhead(1)}><ZoomIn size={15} /></button>
             <span className="zoom-value">{Math.round(zoom / 54 * 100)}%</span>
           </div>
         </div>
@@ -2443,7 +2650,7 @@ function App() {
                 <button className="timeline-marker" title={`${marker.label} · ${formatTime(marker.time)} · double-click to rename · right-click to remove`} aria-label={`Go to marker ${marker.label} at ${formatTime(marker.time)}`} onClick={(event) => { event.stopPropagation(); seekTimeline(marker.time) }} onDoubleClick={() => renameMarker(marker.id)} onContextMenu={(event) => { event.preventDefault(); event.stopPropagation(); removeMarker(marker.id) }}><Flag size={11} /></button>
                 <span className="timeline-marker-stem" />
               </div>)}
-              {timelineRows.map((track) => <div className={`track-lane ${track.kind} ${track.locked ? 'locked-track' : ''} ${track.kind === 'audio' ? (project.mutedTracks?.includes('audio') ? 'inactive-track' : '') : (project.hiddenTracks?.includes(track.kind) ? 'inactive-track' : '')} ${track.soloed ? 'soloed-track' : ''}`} key={track.id} onContextMenu={(event) => openLaneContextMenu(event, track.kind as TrackKind)} onDragOver={(event) => event.preventDefault()} onDrop={(event) => {
+              {timelineRows.map((track) => <div className={`track-lane ${track.kind} ${track.locked ? 'locked-track' : ''} ${track.kind === 'audio' ? (project.mutedTracks?.includes('audio') ? 'inactive-track' : '') : (project.hiddenTracks?.includes(track.kind) ? 'inactive-track' : '')} ${track.soloed ? 'soloed-track' : ''}`} key={track.id} data-track-id={track.id} onContextMenu={(event) => openLaneContextMenu(event, track.kind as TrackKind, track.id)} onDragOver={(event) => event.preventDefault()} onDrop={(event) => {
                 event.preventDefault()
                 if (track.locked) { report('This track is locked.'); return }
                 const transitionId = event.dataTransfer.getData('transitionId')
@@ -2460,9 +2667,9 @@ function App() {
                 }
                 const id = event.dataTransfer.getData('assetId') || dragAsset
                 const asset = project.media.find((item) => item.id === id)
-                if (asset) addAssetToTimeline(asset, track.kind as TrackKind, Math.max(0, (event.clientX - event.currentTarget.getBoundingClientRect().left + (timelineRef.current?.scrollLeft ?? 0)) / zoom), track.overlayLayer)
+                if (asset) addAssetToTimeline(asset, track.kind as TrackKind, Math.max(0, (event.clientX - event.currentTarget.getBoundingClientRect().left + (timelineRef.current?.scrollLeft ?? 0)) / zoom), track.overlayLayer, track.id)
               }}>
-                {project.clips.filter((clip) => clip.track === track.kind && (track.kind !== 'overlay' || (clip.overlayLayer ?? 1) === (track.overlayLayer ?? 1))).map((clip) => {
+                {project.clips.filter((clip) => clipBelongsToTimelineTrack(clip, track, timelineRows)).map((clip) => {
                   const asset = clip.mediaId ? project.media.find((item) => item.id === clip.mediaId) : null
                   return <div className={`timeline-clip ${track.kind} ${multiSelectedClipIds.includes(clip.id) ? 'selected' : ''} ${track.locked ? 'locked-track' : ''}`} key={clip.id} style={{ left: `${clip.start * zoom}px`, width: `${Math.max(28, clip.duration * zoom)}px` }} onContextMenu={(event) => openClipContextMenu(event, clip)} onClick={(event) => { event.stopPropagation(); setTimelineContextMenu(null); setSelectedId(clip.id); setMultiSelectedClipIds((ids) => event.ctrlKey || event.metaKey ? (ids.includes(clip.id) ? ids.filter((id) => id !== clip.id) : [...ids, clip.id]) : [clip.id]) }} onPointerDown={(event) => { if (track.locked) return; if (!(event.target instanceof HTMLElement && event.target.classList.contains('trim-handle'))) beginClipDrag(event, clip, 'move') }} onPointerMove={moveClipDrag} onPointerUp={finishClipDrag} title={`${clip.name} · ${formatTime(clip.duration)} · Ctrl/Cmd-click to multi-select · right-click for actions`}>
                     <div className="trim-handle left" onPointerDown={(event) => { if (track.locked) return; beginClipDrag(event, clip, 'left') }} onPointerMove={moveClipDrag} onPointerUp={finishClipDrag} />
@@ -2482,6 +2689,7 @@ function App() {
                   </div>
                 })}
               </div>)}
+              {snapGuideTime !== null && <div className="snap-guide" style={{ left: `${snapGuideTime * zoom}px` }} />}
               <div className="playhead" style={{ left: `${playhead * zoom}px` }}><div className="playhead-grip" /><div className="playhead-line" /></div>
             </div>
           </div>
@@ -2512,10 +2720,16 @@ function App() {
           <button className="timeline-menu-item danger" role="menuitem" onClick={() => { removeSelected(); setTimelineContextMenu(null) }}><Trash2 size={14} />Delete</button>
         </> : <>
           <button className="timeline-menu-item" role="menuitem" disabled={!copiedClips?.length} onClick={() => pasteClips(timelineContextMenu.time ?? playhead)}><FilePlus2 size={14} />Paste here</button>
+          {timelineContextMenu.track && <button className="timeline-menu-item" role="menuitem" onClick={() => addTrack(timelineContextMenu.track!)}><Plus size={14} />Add {timelineContextMenu.track} track</button>}
+          {timelineContextMenu.trackId && <>
+            <button className="timeline-menu-item" role="menuitem" onClick={() => moveTrack(timelineContextMenu.trackId!, -1)}><ChevronUp size={14} />Move track up</button>
+            <button className="timeline-menu-item" role="menuitem" onClick={() => moveTrack(timelineContextMenu.trackId!, 1)}><ChevronDown size={14} />Move track down</button>
+            <button className="timeline-menu-item danger" role="menuitem" onClick={() => removeTrack(timelineContextMenu.trackId!)}><Trash2 size={14} />Remove track</button>
+          </>}
           {selectedAsset && <button className="timeline-menu-item" role="menuitem" disabled={(selectedAsset.kind === 'audio' && timelineContextMenu.track !== 'audio') || (selectedAsset.kind !== 'audio' && timelineContextMenu.track !== 'video' && timelineContextMenu.track !== 'overlay')} onClick={() => {
-            const { track, time } = timelineContextMenu
+            const { track, trackId, time } = timelineContextMenu
             setTimelineContextMenu(null)
-            if (track) addAssetToTimeline(selectedAsset, track, time)
+            if (track) addAssetToTimeline(selectedAsset, track, time, undefined, trackId)
           }}><Plus size={14} />Add selected media here</button>}
         </>}
       </div>}
