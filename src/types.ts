@@ -1,3 +1,5 @@
+import { sourceConsumedAt } from './duration.ts'
+
 export type MediaKind = 'video' | 'image' | 'audio'
 export type TrackKind = 'video' | 'overlay' | 'text' | 'subtitle' | 'audio'
 export type FilterPresetId = string
@@ -152,6 +154,8 @@ export type StickerCategory = 'emoji' | 'shape' | 'arrow' | 'heart' | 'decorativ
 export interface TimelineClip {
   id: string
   mediaId?: string
+  /** Optional lane identity; omitted on legacy clips which use the first matching track. */
+  timelineTrackId?: string
   track: TrackKind
   name: string
   start: number
@@ -919,6 +923,315 @@ export const slideEdit = (previous: TimelineClip | null, clip: TimelineClip, nex
   return result
 }
 
+export const normalizeTimelineTime = (value: number): number =>
+  Number.isFinite(value) ? Math.max(0, value) : 0
+
+export const clampTimelineClipDuration = (
+  clip: TimelineClip,
+  requestedDuration: number,
+  sourceDuration: number | null | undefined,
+): number => {
+  const minimum = 0.1
+  let maximum = Number.isFinite(sourceDuration)
+    ? Math.max(minimum, (sourceDuration as number - clip.inPoint) / Math.max(0.01, clip.speed))
+    : Number.POSITIVE_INFINITY
+  if (clip.speedRamp?.enabled) {
+    const ramp = clip.speedRamp
+    const speeds = ramp.points.map((point) => point.speed).filter((speed) => speed > 0)
+    const minSpeed = Math.max(0.01, Math.min(clip.speed, ...speeds))
+    const remainingSource = sourceDuration == null
+      ? Number.POSITIVE_INFINITY
+      : Math.max(0, sourceDuration - clip.inPoint)
+    if (Number.isFinite(remainingSource) && remainingSource > 0) {
+      let low = 0
+      let high = Math.max(minimum, remainingSource / minSpeed)
+      for (let i = 0; i < 32; i++) {
+        const middle = (low + high) / 2
+        const consumed = sourceConsumedAt(middle, clip.speed, ramp)
+        if (consumed <= remainingSource) low = middle
+        else high = middle
+      }
+      maximum = Math.min(maximum, high)
+    }
+  }
+  if (!Number.isFinite(maximum)) return Math.max(minimum, normalizeTimelineTime(requestedDuration))
+  return Math.max(minimum, Math.min(normalizeTimelineTime(requestedDuration), maximum))
+}
+
+export interface TimelineSnapResult {
+  time: number
+  guideTime: number | null
+}
+
+export const snapTimelineTime = (
+  proposedTime: number,
+  clips: TimelineClip[],
+  playhead: number,
+  enabled: boolean,
+  sensitivitySeconds: number,
+  draggedDuration = 0,
+): TimelineSnapResult => {
+  const proposed = normalizeTimelineTime(proposedTime)
+  if (!enabled) return { time: proposed, guideTime: null }
+  const sensitivity = Math.max(0.01, sensitivitySeconds)
+  const candidates = new Set<number>([normalizeTimelineTime(playhead)])
+  for (const clip of clips) {
+    candidates.add(normalizeTimelineTime(clip.start))
+    candidates.add(normalizeTimelineTime(clipEnd(clip)))
+  }
+  let nearest: { time: number; guideTime: number; distance: number } | null = null
+  for (const guideTime of candidates) {
+    const startCandidate = normalizeTimelineTime(guideTime)
+    const endCandidate = normalizeTimelineTime(guideTime - Math.max(0, draggedDuration))
+    for (const candidate of draggedDuration > 0 ? [startCandidate, endCandidate] : [startCandidate]) {
+      const proposedDistance = Math.abs(candidate - proposed)
+      if (proposedDistance <= sensitivity && (!nearest || proposedDistance < nearest.distance)) {
+        nearest = { time: candidate, guideTime, distance: proposedDistance }
+      }
+    }
+  }
+  if (!nearest) return { time: proposed, guideTime: null }
+  return { time: normalizeTimelineTime(nearest.time), guideTime: nearest.guideTime }
+}
+
+export const remapKeyframesAfterSplit = (
+  keyframes: ClipKeyframes | undefined,
+  splitLocalTime: number,
+): [ClipKeyframes | undefined, ClipKeyframes | undefined] => {
+  if (!keyframes?.properties) return [undefined, undefined]
+  const leftProperties: ClipKeyframes['properties'] = {}
+  const rightProperties: ClipKeyframes['properties'] = {}
+  for (const [property, frames] of Object.entries(keyframes.properties)) {
+    if (!frames?.length) continue
+    const typedProperty = property as AnimatableProperty
+    leftProperties[typedProperty] = frames
+      .filter((frame) => frame.time <= splitLocalTime)
+      .map((frame) => ({ ...frame }))
+    rightProperties[typedProperty] = frames
+      .filter((frame) => frame.time >= splitLocalTime)
+      .map((frame) => ({
+        ...frame,
+        id: crypto.randomUUID(),
+        time: Math.max(0, frame.time - splitLocalTime),
+      }))
+  }
+  const leftKeys = Object.keys(leftProperties)
+  const rightKeys = Object.keys(rightProperties)
+  return [
+    leftKeys.length ? { properties: leftProperties } : undefined,
+    rightKeys.length ? { properties: rightProperties } : undefined,
+  ]
+}
+
+export const splitTimelineClip = (
+  clip: TimelineClip,
+  splitTime: number,
+  sourceOffset: number,
+): [TimelineClip, TimelineClip] | null => {
+  const split = normalizeTimelineTime(splitTime)
+  if (split <= clip.start || split >= clipEnd(clip)) return null
+  const firstDuration = normalizeTimelineTime(split - clip.start)
+  const secondDuration = normalizeTimelineTime(clipEnd(clip) - split)
+  const [leftMappedKeyframes, rightMappedKeyframes] = remapKeyframesAfterSplit(clip.keyframes, firstDuration)
+  let leftKeyframes = leftMappedKeyframes
+  let rightKeyframes = rightMappedKeyframes
+  if (clip.keyframes?.properties) {
+    const leftProperties = leftKeyframes?.properties ?? {}
+    const rightProperties = rightKeyframes?.properties ?? {}
+    for (const [property, frames] of Object.entries(clip.keyframes.properties)) {
+      if (!frames?.length) continue
+      const typedProperty = property as AnimatableProperty
+      const orderedFrames = [...frames].sort((a, b) => a.time - b.time)
+      const nextFrame = orderedFrames.find((frame) => frame.time >= firstDuration)
+      const boundary = {
+        id: crypto.randomUUID(),
+        time: firstDuration,
+        value: evaluatePropertyAt(clip, typedProperty, firstDuration),
+        easing: nextFrame?.easing ?? 'linear' as EasingType,
+      }
+      if (!leftProperties[typedProperty]?.some((frame) => frame.time === firstDuration)) {
+        leftProperties[typedProperty] = [...(leftProperties[typedProperty] ?? []), boundary]
+      }
+      if (!rightProperties[typedProperty]?.some((frame) => frame.time === 0)) {
+        rightProperties[typedProperty] = [
+          { ...boundary, id: crypto.randomUUID(), time: 0 },
+          ...(rightProperties[typedProperty] ?? []).map((frame) => ({ ...frame, id: crypto.randomUUID() })),
+        ]
+      }
+    }
+    leftKeyframes = Object.keys(leftProperties).length ? { properties: leftProperties } : undefined
+    rightKeyframes = Object.keys(rightProperties).length ? { properties: rightProperties } : undefined
+  }
+  const left: TimelineClip = {
+    ...clip,
+    duration: firstDuration,
+    keyframes: leftKeyframes,
+  }
+  const right: TimelineClip = {
+    ...clip,
+    id: crypto.randomUUID(),
+    start: split,
+    inPoint: Math.max(0, clip.inPoint + sourceOffset),
+    duration: secondDuration,
+    keyframes: rightKeyframes,
+  }
+  if (clip.keyframesExtended?.properties) {
+    const leftExtended: ClipKeyframesExtended['properties'] = {}
+    const rightExtended: ClipKeyframesExtended['properties'] = {}
+    for (const [property, frames] of Object.entries(clip.keyframesExtended.properties)) {
+      if (!frames?.length) continue
+      const typedProperty = property as AnimatableProperty
+      leftExtended[typedProperty] = frames
+        .filter((frame) => frame.time <= firstDuration)
+        .map((frame) => ({ ...frame }))
+      rightExtended[typedProperty] = frames
+        .filter((frame) => frame.time >= firstDuration)
+        .map((frame) => ({
+          ...frame,
+          id: crypto.randomUUID(),
+          time: Math.max(0, frame.time - firstDuration),
+        }))
+      const orderedFrames = [...frames].sort((a, b) => a.time - b.time)
+      const nextFrame = orderedFrames.find((frame) => frame.time >= firstDuration)
+      const boundary = {
+        id: crypto.randomUUID(),
+        time: firstDuration,
+        value: evaluatePropertyAtExtended(clip, typedProperty, firstDuration),
+        easing: nextFrame?.easing ?? 'linear' as EasingType,
+        bezier: nextFrame?.bezier,
+      }
+      if (!leftExtended[typedProperty]?.some((frame) => frame.time === firstDuration)) {
+        leftExtended[typedProperty] = [...(leftExtended[typedProperty] ?? []), boundary]
+      }
+      if (!rightExtended[typedProperty]?.some((frame) => frame.time === 0)) {
+        rightExtended[typedProperty] = [
+          { ...boundary, id: crypto.randomUUID(), time: 0 },
+          ...(rightExtended[typedProperty] ?? []).map((frame) => ({ ...frame, id: crypto.randomUUID() })),
+        ]
+      }
+    }
+    left.keyframesExtended = Object.keys(leftExtended).length ? { properties: leftExtended } : undefined
+    right.keyframesExtended = Object.keys(rightExtended).length ? { properties: rightExtended } : undefined
+  }
+  if (clip.speedRamp?.enabled) {
+    const points = [...clip.speedRamp.points].sort((a, b) => a.time - b.time)
+    const splitSpeed = evaluateSpeedAt(clip.speedRamp, firstDuration)
+    left.speedRamp = {
+      ...clip.speedRamp,
+      points: [
+        ...points.filter((point) => point.time <= firstDuration).map((point) => ({ ...point })),
+        ...(points.some((point) => point.time === firstDuration)
+          ? []
+          : [{ id: crypto.randomUUID(), time: firstDuration, speed: splitSpeed, ease: 'linear' as EasingType }]),
+      ],
+    }
+    right.speedRamp = {
+      ...clip.speedRamp,
+      points: [
+        ...(points.some((point) => point.time === firstDuration)
+          ? []
+          : [{ id: crypto.randomUUID(), time: 0, speed: splitSpeed, ease: 'linear' as EasingType }]),
+        ...points.filter((point) => point.time >= firstDuration).map((point) => ({
+          ...point,
+          id: crypto.randomUUID(),
+          time: Math.max(0, point.time - firstDuration),
+        })),
+      ],
+    }
+  }
+  return [left, right]
+}
+
+export const trimTimelineClipLeft = (
+  clip: TimelineClip,
+  requestedStart: number,
+  sourceDuration: number | null | undefined,
+): TimelineClip => {
+  const minimumStart = clip.start
+  const maximumStart = clipEnd(clip) - 0.1
+  const start = Math.max(minimumStart, Math.min(maximumStart, normalizeTimelineTime(requestedStart)))
+  const duration = Math.max(0.1, clipEnd(clip) - start)
+  const timelineOffset = Math.max(0, start - clip.start)
+  const sourceConsumed = sourceConsumedAt(timelineOffset, clip.speed, clip.speedRamp)
+  let inPoint = clip.inPoint + sourceConsumed
+  if (Number.isFinite(sourceDuration)) {
+    inPoint = Math.max(0, Math.min(inPoint, (sourceDuration as number) - 0.001))
+  }
+  const keyframes = clip.keyframes?.properties
+    ? { properties: Object.fromEntries(Object.entries(clip.keyframes.properties).map(([property, frames]) => {
+        const typedProperty = property as AnimatableProperty
+        const nextFrames = frames
+          .filter((frame) => frame.time >= timelineOffset)
+          .map((frame) => ({ ...frame, time: frame.time - timelineOffset }))
+        if (!nextFrames.some((frame) => frame.time === 0)) {
+          const nextFrame = [...frames].sort((a, b) => a.time - b.time).find((frame) => frame.time >= timelineOffset)
+          nextFrames.push({
+            id: crypto.randomUUID(),
+            time: 0,
+            value: evaluatePropertyAt(clip, typedProperty, timelineOffset),
+            easing: nextFrame?.easing ?? 'linear',
+          })
+        }
+        return [typedProperty, nextFrames]
+      })) }
+    : clip.keyframes
+  const keyframesExtended = clip.keyframesExtended?.properties
+    ? { properties: Object.fromEntries(Object.entries(clip.keyframesExtended.properties).map(([property, frames]) => {
+        const typedProperty = property as AnimatableProperty
+        const nextFrames = frames
+          .filter((frame) => frame.time >= timelineOffset)
+          .map((frame) => ({ ...frame, time: frame.time - timelineOffset }))
+        if (!nextFrames.some((frame) => frame.time === 0)) {
+          const nextFrame = [...frames].sort((a, b) => a.time - b.time).find((frame) => frame.time >= timelineOffset)
+          nextFrames.push({
+            id: crypto.randomUUID(),
+            time: 0,
+            value: evaluatePropertyAtExtended(clip, typedProperty, timelineOffset),
+            easing: nextFrame?.easing ?? 'linear',
+            bezier: nextFrame?.bezier,
+          })
+        }
+        return [typedProperty, nextFrames]
+      })) }
+    : clip.keyframesExtended
+  const speedRamp = clip.speedRamp?.enabled
+    ? {
+        ...clip.speedRamp,
+        points: [
+          ...clip.speedRamp.points
+            .filter((point) => point.time >= timelineOffset)
+            .map((point) => ({ ...point, time: point.time - timelineOffset })),
+        ],
+      }
+    : clip.speedRamp
+  if (speedRamp?.enabled && !speedRamp.points.some((point) => point.time === 0)) {
+    speedRamp.points.unshift({
+      id: crypto.randomUUID(),
+      time: 0,
+      speed: evaluateSpeedAt(clip.speedRamp!, timelineOffset),
+      ease: 'linear',
+    })
+  }
+  return {
+    ...clip,
+    start,
+    inPoint: Math.max(0, inPoint),
+    duration,
+    keyframes,
+    keyframesExtended,
+    speedRamp,
+  }
+}
+
+export const trimTimelineClipRight = (
+  clip: TimelineClip,
+  requestedDuration: number,
+  sourceDuration: number | null | undefined,
+): TimelineClip => ({
+  ...clip,
+  duration: clampTimelineClipDuration(clip, requestedDuration, sourceDuration),
+})
+
 export const DEFAULT_OVERLAY_LAYOUT = {
   positionX: 28,
   positionY: -26,
@@ -1013,6 +1326,20 @@ export const DEFAULT_TRACKS: TimelineTrack[] = [
 
 export const trackForClip = (clip: TimelineClip): TimelineTrackKind =>
   clip.track === 'overlay' ? 'overlay' : clip.track
+
+export const clipBelongsToTimelineTrack = (
+  clip: TimelineClip,
+  track: TimelineTrack,
+  tracks: TimelineTrack[],
+): boolean => {
+  if (clip.track !== track.kind) return false
+  if (clip.timelineTrackId && tracks.some((candidate) => candidate.id === clip.timelineTrackId)) {
+    return clip.timelineTrackId === track.id
+  }
+  if (track.kind === 'overlay') return (clip.overlayLayer ?? 1) === (track.overlayLayer ?? 1)
+  const firstMatchingTrack = tracks.find((candidate) => candidate.kind === track.kind)
+  return firstMatchingTrack?.id === track.id
+}
 
 /* ============================================================================
    Phase 2+: Keyframe interpolation (Bézier) and keyframe markers on timeline

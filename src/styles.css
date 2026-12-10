@@ -350,6 +350,7 @@ button:disabled { opacity: .42; cursor: not-allowed; }
 .timeline-inner { position: relative; min-width: 100%; }
 .ruler { height: 27px; position: sticky; top: 0; z-index: 5; background-color: #17181b; background-image: repeating-linear-gradient(to right, #44454b 0, #44454b 1px, transparent 1px, transparent 100%); background-position: 0 0; border-bottom: 1px solid #33343a; }
 .ruler span { position: absolute; top: 5px; padding-left: 4px; color: #85868e; font: 8px 'DM Sans', sans-serif; }
+.snap-guide { position: absolute; z-index: 7; top: 27px; bottom: 0; width: 1px; background: #d3ff8b; box-shadow: 0 0 5px #b9f35a88; pointer-events: none; }
 .timeline-marker-wrap { position: absolute; z-index: 6; top: 0; height: 100%; width: 0; pointer-events: none; }
 .timeline-marker { position: absolute; z-index: 2; top: 2px; left: -7px; width: 15px; height: 17px; padding: 0; display: grid; place-items: center; color: #161910; background: var(--accent); border: 0; border-radius: 4px 4px 4px 1px; cursor: pointer; pointer-events: auto; }
 .timeline-marker:hover { background: #d3ff8b; }
