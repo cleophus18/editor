@@ -5,7 +5,7 @@ import {
   Download, FileAudio2, FileImage, FilePlus2, FileVideo2, FileType2, Film, FolderOpen,
   ChevronLeft, ChevronRight, Flag, ImagePlus, Eye, EyeOff, Layers2, Magnet, Maximize2, Minus,
   Music2, Pause, Play, Plus, Redo2, Repeat, Scissors, Settings2, SlidersHorizontal, Sparkles,
-  Trash2, Type, Undo2, Upload, Lock, Unlock,
+  Trash2, Type, Undo2, Upload, Lock, Unlock, Square,
   VolumeX, X, ZoomIn, ZoomOut, ChevronUp,
   MoveHorizontal, MoveDiagonal, Maximize, Minimize,
 } from 'lucide-react'
@@ -17,6 +17,7 @@ import { validateEffectPack } from './effect-packs'
 import EffectCover from './EffectCover'
 import { convertVideoToMp4 } from './video-conversion'
 import { isFinitePositive, sourceConsumedAt } from './duration'
+import { activeClipsAtTime, advancePlaybackClock, clampMediaTime, clampPlaybackTime, createPlaybackAnchor, frameStepTime, getMediaSeekTarget, sourceTimeAtTimelinePosition } from './playback'
 
 type WorkspaceTab = 'Media' | 'Audio' | 'Text' | 'Stickers' | 'Effects' | 'Transitions' | 'Filters' | 'Enhance'
 type HistoryEntry = {
@@ -209,6 +210,8 @@ function App() {
   const [transitionDuration, setTransitionDuration] = useState(0.6)
   const [playhead, setPlayhead] = useState(0)
   const [playing, setPlaying] = useState(false)
+  const [seekRevision, setSeekRevision] = useState(0)
+  const [previewErrors, setPreviewErrors] = useState<Record<string, string>>({})
   const [snapEnabled, setSnapEnabled] = useState(true)
   const [snapSensitivity, setSnapSensitivity] = useState(0.14)
   const [snapGuideTime, setSnapGuideTime] = useState<number | null>(null)
@@ -263,6 +266,10 @@ function App() {
   const trackLabelsRef = useRef<HTMLDivElement>(null)
   const visualVideoRefs = useRef(new Map<string, HTMLVideoElement>())
   const audioRefs = useRef(new Map<string, HTMLAudioElement>())
+  const playbackFailuresRef = useRef(new Set<string>())
+  const playbackRequestsRef = useRef(new Set<string>())
+  const missingAudioWarningsRef = useRef(new Set<string>())
+  const lastMediaSeekRevisionRef = useRef(new WeakMap<HTMLMediaElement, number>())
   const clockRef = useRef<number | null>(null)
   const playStartRef = useRef<{ time: number; now: number }>({ time: 0, now: 0 })
   const lastClockPaintRef = useRef(0)
@@ -307,9 +314,15 @@ function App() {
   const visibleVisualClips = useMemo(() => project.clips.filter((clip) =>
     (clip.track === 'video' || clip.track === 'overlay') && !project.hiddenTracks?.includes(clip.track)),
   [project.clips, project.hiddenTracks])
-  const activeVisualClips = useMemo(() => visibleVisualClips
-    .filter((clip) => playhead >= clip.start && playhead < clipEnd(clip))
+  const activeVisualClips = useMemo(() => activeClipsAtTime(visibleVisualClips, playhead)
     .sort(visualClipOrder), [visibleVisualClips, playhead])
+  const previewMediaIssue = activeVisualClips.map((clip) => {
+    const asset = project.media.find((item) => item.id === clip.mediaId)
+      ?? project.stickers?.find((item) => item.id === clip.mediaId)
+    if (!asset && BUILTIN_STICKERS.some((sticker) => sticker.id === clip.mediaId)) return null
+    if (!asset?.url) return `${clip.name}: the source media is missing.`
+    return previewErrors[clip.id] ? `${clip.name}: ${previewErrors[clip.id]}` : null
+  }).find((issue): issue is string => issue !== null)
   const previewTransitionPairs = useMemo(() => activeTransitionPairs(visibleVisualClips, playhead), [visibleVisualClips, playhead])
   const previewVisualClips = useMemo(() => {
     const clips = [...activeVisualClips]
@@ -348,6 +361,19 @@ function App() {
     setMessage(text)
     window.setTimeout(() => setMessage(''), 4000)
   }, [])
+
+  const clearPreviewError = (clipId: string) => {
+    setPreviewErrors((errors) => {
+      if (!(clipId in errors)) return errors
+      const next = { ...errors }
+      delete next[clipId]
+      return next
+    })
+  }
+
+  const setPreviewError = (clipId: string, message: string) => {
+    setPreviewErrors((errors) => errors[clipId] === message ? errors : { ...errors, [clipId]: message })
+  }
 
   const persist = useCallback(async (current: EditorProject) => {
     const revision = ++persistRevisionRef.current
@@ -445,38 +471,90 @@ function App() {
     for (const clip of previewVisualClips) {
       const asset = project.media.find((item) => item.id === clip.mediaId)
       const video = visualVideoRefs.current.get(clip.id)
-      if (!video || asset?.kind !== 'video' || !asset.url) continue
-      if (video.src !== asset.url) video.src = asset.url
+      if (!video) continue
+      if (asset?.kind !== 'video' || !asset.url) {
+        video.pause()
+        continue
+      }
+      if (video.src !== asset.url) {
+        video.src = asset.url
+        lastMediaSeekRevisionRef.current.delete(video)
+      }
       const heldFrame = !activeIds.has(clip.id)
-      const clipTime = heldFrame ? Math.max(0, clip.duration - 1 / 30) : Math.max(0, playhead - clip.start)
-      const sourceTime = clip.inPoint + (clip.speedRamp?.enabled ? integrateSpeed(clip.speedRamp, clipTime) : clipTime * clip.speed)
-      if (Number.isFinite(sourceTime) && Math.abs(video.currentTime - sourceTime) > 0.45) video.currentTime = Math.min(sourceTime, Math.max(0, video.duration || sourceTime))
-      video.muted = clip.muted || heldFrame
+      const clipTime = heldFrame ? Math.max(0, clip.duration - 1 / Math.max(1, project.fps)) : Math.max(0, playhead - clip.start)
+      const sourceTime = sourceTimeAtTimelinePosition(clip, clip.start + clipTime)
+      const forcedSeek = lastMediaSeekRevisionRef.current.get(video) !== seekRevision
+      const seekTarget = getMediaSeekTarget(video.currentTime, sourceTime, forcedSeek || !playing ? 0.001 : 0.08)
+      if (seekTarget !== null && video.readyState >= 1) {
+        video.currentTime = clampMediaTime(seekTarget, video.duration)
+      }
+      lastMediaSeekRevisionRef.current.set(video, seekRevision)
+      const audioMuted = Boolean(clip.muted || heldFrame || project.mutedTracks?.includes('audio')
+        || project.hiddenTracks?.includes('audio') || project.hiddenTracks?.includes(clip.track))
+      video.muted = audioMuted
+      video.volume = Math.max(0, Math.min(1, audioGainAt(clip, playhead)))
       video.playbackRate = Math.min(4, Math.max(0.25, clip.speedRamp?.enabled ? evaluateSpeedAt(clip.speedRamp, clipTime) : clip.speed))
-      if (playing && !heldFrame) void video.play().catch(() => undefined)
-      else video.pause()
+      if (playing && !heldFrame) {
+        if (video.paused && !playbackFailuresRef.current.has(clip.id) && !playbackRequestsRef.current.has(clip.id)) {
+          playbackRequestsRef.current.add(clip.id)
+          void video.play().catch((error: unknown) => {
+            if (error instanceof DOMException && error.name === 'AbortError') return
+            playbackFailuresRef.current.add(clip.id)
+            const detail = error instanceof Error ? error.message : 'the browser could not start playback'
+            report(`Video preview failed for "${asset.name}": ${detail}`)
+          }).finally(() => playbackRequestsRef.current.delete(clip.id))
+        }
+      } else video.pause()
     }
     visualVideoRefs.current.forEach((video, id) => {
       if (!visibleIds.has(id)) video.pause()
     })
-  }, [activeVisualClips, previewVisualClips, project.media, playhead, playing])
+  }, [activeVisualClips, previewVisualClips, project.media, project.fps, project.mutedTracks, project.hiddenTracks, playhead, playing, seekRevision, report])
 
   useEffect(() => {
     for (const clip of project.clips.filter((item) => item.track === 'audio')) {
       const audio = audioRefs.current.get(clip.id)
       const asset = project.media.find((item) => item.id === clip.mediaId)
-      if (!audio || !asset?.url) continue
-      if (audio.src !== asset.url) audio.src = asset.url
-      const inside = playhead >= clip.start && playhead < clipEnd(clip) && !clip.muted && !project.mutedTracks?.includes('audio')
+      if (!audio) continue
+      if (!asset?.url) {
+        audio.pause()
+        const active = playhead >= clip.start && playhead < clipEnd(clip)
+        if (active && !missingAudioWarningsRef.current.has(clip.id)) {
+          missingAudioWarningsRef.current.add(clip.id)
+          report(`Audio preview unavailable for "${clip.name}": the source media is missing.`)
+        }
+        continue
+      }
+      missingAudioWarningsRef.current.delete(clip.id)
+      if (audio.src !== asset.url) {
+        audio.src = asset.url
+        lastMediaSeekRevisionRef.current.delete(audio)
+      }
+      const inside = playhead >= clip.start && playhead < clipEnd(clip) && !clip.muted
+        && !project.mutedTracks?.includes('audio') && !project.hiddenTracks?.includes('audio')
       const clipTime = Math.max(0, playhead - clip.start)
-      const sourceTime = clip.inPoint + (clip.speedRamp?.enabled ? integrateSpeed(clip.speedRamp, clipTime) : clipTime * clip.speed)
-      if (inside && Math.abs(audio.currentTime - sourceTime) > 0.5) audio.currentTime = sourceTime
+      const sourceTime = sourceTimeAtTimelinePosition(clip, playhead)
+      const forcedSeek = lastMediaSeekRevisionRef.current.get(audio) !== seekRevision
+      const seekTarget = getMediaSeekTarget(audio.currentTime, sourceTime, forcedSeek || !playing ? 0.001 : 0.08)
+      if (inside && seekTarget !== null && audio.readyState >= 1) {
+        audio.currentTime = clampMediaTime(seekTarget, audio.duration)
+      }
+      lastMediaSeekRevisionRef.current.set(audio, seekRevision)
       audio.volume = Math.max(0, Math.min(1, audioGainAt(clip, playhead)))
       audio.playbackRate = Math.min(4, Math.max(0.25, clip.speedRamp?.enabled ? evaluateSpeedAt(clip.speedRamp, clipTime) : clip.speed))
-      if (playing && inside) void audio.play().catch(() => undefined)
-      else audio.pause()
+      if (playing && inside) {
+        if (audio.paused && !playbackFailuresRef.current.has(clip.id) && !playbackRequestsRef.current.has(clip.id)) {
+          playbackRequestsRef.current.add(clip.id)
+          void audio.play().catch((error: unknown) => {
+            if (error instanceof DOMException && error.name === 'AbortError') return
+            playbackFailuresRef.current.add(clip.id)
+            const detail = error instanceof Error ? error.message : 'the browser could not start playback'
+            report(`Audio preview failed for "${asset.name}": ${detail}`)
+          }).finally(() => playbackRequestsRef.current.delete(clip.id))
+        }
+      } else audio.pause()
     }
-  }, [project.clips, project.media, project.mutedTracks, playhead, playing])
+  }, [project.clips, project.media, project.mutedTracks, project.hiddenTracks, playhead, playing, seekRevision, report])
 
   useEffect(() => {
     if (screen !== 'editor') return
@@ -500,7 +578,7 @@ function App() {
       } else if (command && event.key.toLowerCase() === 's') {
         event.preventDefault()
         shortcutsRef.current.save()
-      } else if (event.code === 'Space' && !editingText) {
+      } else if (event.code === 'Space' && !editingText && !event.repeat) {
         event.preventDefault()
         shortcutsRef.current.togglePlayback()
       } else if ((event.key === 'Delete' || event.key === 'Backspace') && !editingText) {
@@ -535,24 +613,18 @@ function App() {
       clockRef.current = null
       return
     }
-    playStartRef.current = { time: playhead, now: performance.now() }
+    playStartRef.current = createPlaybackAnchor(playhead, performance.now(), duration)
     lastClockPaintRef.current = 0
     const tick = (now: number) => {
-      const next = playStartRef.current.time + (now - playStartRef.current.now) / 1000
-      if (next >= duration) {
-        if (loopPlayback && duration > 0) {
-          playStartRef.current = { time: 0, now }
-          setPlayhead(0)
-          clockRef.current = requestAnimationFrame(tick)
-          return
-        }
-        setPlayhead(duration)
+      const current = advancePlaybackClock(playStartRef.current, now, duration, loopPlayback)
+      if (current.ended) {
+        setPlayhead(current.time)
         setPlaying(false)
         return
       }
       if (now - lastClockPaintRef.current >= 50) {
         lastClockPaintRef.current = now
-        setPlayhead(next)
+        setPlayhead(current.time)
       }
       clockRef.current = requestAnimationFrame(tick)
     }
@@ -662,7 +734,7 @@ function App() {
     commitClips([...project.clips, clip])
     setSelectedId(clip.id)
     setMultiSelectedClipIds([clip.id])
-    setPlayhead(start)
+    seekTimeline(start)
     setSelectedStickerClip(null)
   }
 
@@ -691,7 +763,7 @@ function App() {
     setSelectedId(clip.id)
     setMultiSelectedClipIds([clip.id])
     setSelectedStickerClip(clip.id)
-    setPlayhead(start)
+    seekTimeline(start)
     setActiveTab('Media')
   }
 
@@ -810,7 +882,7 @@ function App() {
     setSelectedId(copy.id)
     setMultiSelectedClipIds([copy.id])
     setSelectedStickerClip(copy.id)
-    setPlayhead(target)
+    seekTimeline(target)
   }
 
   const bringStickerForward = (clipId: string) => moveOverlayLayer(clipId, 1)
@@ -1337,14 +1409,22 @@ function App() {
   }
 
   const seekTimeline = (time: number) => {
-    const next = duration === 0 ? 0 : Math.min(duration, Math.max(0, time))
+    const next = clampPlaybackTime(time, duration)
+    const now = performance.now()
+    playStartRef.current = createPlaybackAnchor(next, now, duration)
     setPlayhead(next)
+    setSeekRevision((revision) => revision + 1)
     const viewport = timelineRef.current
-    if (!viewport) return
-    const position = time * zoom
-    if (position < viewport.scrollLeft || position > viewport.scrollLeft + viewport.clientWidth) {
-      viewport.scrollLeft = Math.max(0, position - viewport.clientWidth / 2)
+    if (viewport) {
+      const position = next * zoom
+      if (position < viewport.scrollLeft || position > viewport.scrollLeft + viewport.clientWidth) {
+        viewport.scrollLeft = Math.max(0, position - viewport.clientWidth / 2)
+      }
     }
+  }
+
+  const stepPreviewFrame = (direction: -1 | 1) => {
+    seekTimeline(frameStepTime(playhead, direction, project.fps, duration))
   }
 
   const selectedTimelineClips = () => {
@@ -1378,7 +1458,7 @@ function App() {
     commitClips([...project.clips, ...pasted])
     setSelectedId(pasted[pasted.length - 1].id)
     setMultiSelectedClipIds(pasted.map((clip) => clip.id))
-    setPlayhead(target)
+    seekTimeline(target)
     setTimelineContextMenu(null)
   }
 
@@ -1665,13 +1745,16 @@ function App() {
     if (!timelineRef.current || event.target instanceof HTMLElement && event.target.closest('.timeline-clip')) return
     const bounds = timelineRef.current.getBoundingClientRect()
     const time = Math.max(0, Math.min(duration, (event.clientX - bounds.left + timelineRef.current.scrollLeft) / zoom))
-    if (playing) playStartRef.current = { time, now: performance.now() }
-    setPlayhead(time)
+    seekTimeline(time)
   }
 
   const setProjectName = (name: string) => setProject((previous) => ({ ...previous, name }))
 
   const openProject = (item: EditorProject) => {
+    setPlaying(false)
+    playbackFailuresRef.current.clear()
+    missingAudioWarningsRef.current.clear()
+    setPreviewErrors({})
     mediaUrlsRef.current.forEach((url) => URL.revokeObjectURL(url))
     mediaUrlsRef.current.clear()
     const recovered = restoreMediaUrls({
@@ -1691,11 +1774,17 @@ function App() {
     setProject(recovered)
     setCopiedClips(null)
     setPlayhead(0)
+    playStartRef.current = createPlaybackAnchor(0, performance.now(), duration)
+    setSeekRevision((revision) => revision + 1)
     setSelectedId(null)
     setScreen('editor')
   }
 
   const createNewProject = () => {
+    setPlaying(false)
+    playbackFailuresRef.current.clear()
+    missingAudioWarningsRef.current.clear()
+    setPreviewErrors({})
     mediaUrlsRef.current.forEach((url) => URL.revokeObjectURL(url))
     mediaUrlsRef.current.clear()
     const next = createProject()
@@ -1703,6 +1792,8 @@ function App() {
     setHistory([])
     setFuture([])
     setPlayhead(0)
+    playStartRef.current = createPlaybackAnchor(0, performance.now(), duration)
+    setSeekRevision((revision) => revision + 1)
     setSelectedId(null)
     setCopiedClips(null)
     setScreen('editor')
@@ -1790,8 +1881,29 @@ function App() {
 
   const togglePlayback = () => {
     if (!duration) { report('Import a video or image and add it to the timeline to preview.'); return }
-    if (!playing && playhead >= duration) setPlayhead(0)
-    setPlaying((value) => !value)
+    const now = performance.now()
+    if (playing) {
+      if (clockRef.current !== null) cancelAnimationFrame(clockRef.current)
+      clockRef.current = null
+      const paused = advancePlaybackClock(playStartRef.current, now, duration, loopPlayback)
+      playStartRef.current = createPlaybackAnchor(paused.time, now, duration)
+      setPlayhead(paused.time)
+      setPlaying(false)
+      return
+    }
+    const start = playhead >= duration ? 0 : playhead
+    playbackFailuresRef.current.clear()
+    if (start !== playhead) seekTimeline(start)
+    else playStartRef.current = createPlaybackAnchor(start, now, duration)
+    setPlaying(true)
+  }
+
+  const stopPlayback = () => {
+    if (clockRef.current !== null) cancelAnimationFrame(clockRef.current)
+    clockRef.current = null
+    playbackFailuresRef.current.clear()
+    setPlaying(false)
+    seekTimeline(0)
   }
 
   const exportVideo = async () => {
@@ -2409,7 +2521,7 @@ function App() {
                     onPointerDown={(event) => startStickerTransform(event as unknown as ReactPointerEvent<HTMLDivElement>, clip.id, 'move')}
                     onPointerMove={(event) => moveStickerTransform(event as unknown as ReactPointerEvent<HTMLDivElement>)}
                     onPointerUp={finishStickerTransform}
-                    ><img src={asset.url} className="preview-image" style={{ ...transitionVisualStyle, filter, clipPath: cropInset }} /><div className="preview-filter-overlay" style={{ ...clipOverlay, ...transitionStyleForClip }} /></div>
+                    ><img src={asset.url} className="preview-image" style={{ ...transitionVisualStyle, filter, clipPath: cropInset }} onLoad={() => clearPreviewError(clip.id)} onError={() => setPreviewError(clip.id, 'the image could not be decoded or loaded')} /><div className="preview-filter-overlay" style={{ ...clipOverlay, ...transitionStyleForClip }} /></div>
                   : asset.kind === 'video'
                     ? <div className={`preview-layer ${clip.track} ${isSelectedOverlay ? 'sticker-selected' : ''}`} key={clip.id} style={layerStyle}
                       onPointerDown={(event) => startStickerTransform(event as unknown as ReactPointerEvent<HTMLDivElement>, clip.id, 'move')}
@@ -2418,11 +2530,24 @@ function App() {
                       ><video ref={(element) => {
                       if (element) visualVideoRefs.current.set(clip.id, element)
                       else visualVideoRefs.current.delete(clip.id)
-                    }} className="preview-video" style={{ ...transitionVisualStyle, filter, clipPath: cropInset }} playsInline /><div className="preview-filter-overlay" style={{ ...clipOverlay, ...transitionStyleForClip }} /></div>
+                    }} className="preview-video" style={{ ...transitionVisualStyle, filter, clipPath: cropInset }} playsInline preload="auto"
+                    onLoadedMetadata={() => setSeekRevision((revision) => revision + 1)}
+                    onLoadedData={() => clearPreviewError(clip.id)}
+                    onPlaying={() => {
+                      playbackFailuresRef.current.delete(clip.id)
+                      playbackRequestsRef.current.delete(clip.id)
+                    }}
+                    onSeeking={(event) => { event.currentTarget.style.visibility = 'hidden' }}
+                    onSeeked={(event) => { event.currentTarget.style.visibility = 'visible' }}
+                    onError={(event) => {
+                      const mediaError = event.currentTarget.error
+                      setPreviewError(clip.id, mediaError?.message || 'the video format is unsupported or the file is unavailable')
+                    }} /><div className="preview-filter-overlay" style={{ ...clipOverlay, ...transitionStyleForClip }} /></div>
                     : null
               })}
               {previewTransition && <div className="preview-transition-overlay" style={transitionOverlayStyle(previewTransition, playhead)} />}
               {!activeVisualClips.length && !project.clips.some((clip) => (clip.track === 'video' || clip.track === 'overlay') && playhead >= clip.start && playhead < clipEnd(clip)) && <div className="preview-empty"><div className="preview-mark"><Clapperboard size={29} /></div><b>Your canvas is ready</b><span>Import media, then add it to the timeline</span><button className="button primary" onClick={() => fileInput.current?.click()}><Upload size={15} /> Import media</button></div>}
+              {previewMediaIssue && <div className="preview-error" role="alert"><b>Preview unavailable</b><span>{previewMediaIssue}</span></div>}
               {displayedTextClip && <div className="preview-text" style={{ color: displayedTextClip.color, fontSize: `clamp(18px, ${displayedTextClip.fontSize ?? 54}px, 10vw)`, fontFamily: displayedTextClip.fontFamily ? `"${displayedTextClip.fontFamily}", sans-serif` : undefined }}>{displayedTextClip.text}</div>}
               {activeStickerClips.map((clip) => {
                 const sticker = project.stickers?.find((s) => s.id === clip.mediaId) ?? project.media.find((item) => item.id === clip.mediaId)
@@ -2467,13 +2592,19 @@ function App() {
             </div>
           </div>
           <div className="preview-controls">
-            <div className="playback-group"><button className="icon-button" title="Previous frame" onClick={() => setPlayhead((v) => Math.max(0, v - 1 / project.fps))}><Minus size={14} /></button><button className="play-main" onClick={togglePlayback} title={playing ? 'Pause' : 'Play'}><span className={`play-icon ${playing ? 'pause' : 'play'}`}>{playing ? <Pause size={17} fill="currentColor" /> : <Play size={17} fill="currentColor" />}</span></button><button className="icon-button" title="Next frame" onClick={() => setPlayhead((v) => Math.min(duration, v + 1 / project.fps))}><Plus size={14} /></button></div>
-            <div className="time-readout"><b>{formatTime(playhead)}</b><span>/</span>{formatTime(duration)}</div>
+            <div className="playback-group"><button className="icon-button" title="Previous frame" aria-label="Previous frame" onClick={() => stepPreviewFrame(-1)}><Minus size={14} /></button><button className="icon-button" title="Stop and return to the start" aria-label="Stop playback" onClick={stopPlayback}><Square size={13} fill="currentColor" /></button><button className="play-main" onClick={togglePlayback} title={playing ? 'Pause' : 'Play'} aria-label={playing ? 'Pause playback' : 'Play playback'}><span className={`play-icon ${playing ? 'pause' : 'play'}`}>{playing ? <Pause size={17} fill="currentColor" /> : <Play size={17} fill="currentColor" />}</span></button><button className="icon-button" title="Next frame" aria-label="Next frame" onClick={() => stepPreviewFrame(1)}><Plus size={14} /></button></div>
+            <div className="time-readout"><b>{formatTime(playhead, project.fps)}</b><span>/</span>{formatTime(duration, project.fps)}</div>
             <div className="preview-control-right"><button className={`icon-button ${compareOriginal ? 'active' : ''}`} title={compareOriginal ? 'Show filtered preview' : 'Compare original'} aria-label="Compare original" onClick={() => setCompareOriginal((value) => !value)}><Eye size={15} /></button><button className={`icon-button ${trimMode ? 'active' : ''}`} title="Crop preview" onClick={() => { const ratio = project.settings.aspectRatio === '16:9' ? '9:16' : '16:9'; setProject((p) => ({ ...p, settings: { ...p.settings, aspectRatio: ratio }, ...dimensionsForAspect(ratio, 1080) })); setTrimMode((value) => !value) }}><Crop size={16} /></button><select className="compact-select" value={project.settings.aspectRatio} aria-label="Aspect ratio" onChange={(event) => setProject((p) => ({ ...p, settings: { ...p.settings, aspectRatio: event.target.value }, ...dimensionsForAspect(event.target.value, 1080) }))}><option>16:9</option><option>9:16</option><option>1:1</option><option>4:3</option></select><button className="icon-button" title="Fit preview" onClick={() => document.querySelector('.preview-frame')?.requestFullscreen?.()}><Maximize2 size={15} /></button></div>
           </div>
-          {project.clips.filter((clip) => clip.track === 'audio').map((clip) => <audio key={clip.id} className="hidden-audio" ref={(element) => {
+          {project.clips.filter((clip) => clip.track === 'audio').map((clip) => <audio key={clip.id} className="hidden-audio" preload="metadata" ref={(element) => {
             if (element) audioRefs.current.set(clip.id, element)
             else audioRefs.current.delete(clip.id)
+          }} onLoadedMetadata={() => setSeekRevision((revision) => revision + 1)} onPlaying={() => {
+            playbackFailuresRef.current.delete(clip.id)
+            playbackRequestsRef.current.delete(clip.id)
+          }} onError={(event) => {
+            const asset = project.media.find((item) => item.id === clip.mediaId)
+            report(`Audio preview unavailable${asset ? ` for "${asset.name}"` : ''}: ${event.currentTarget.error?.message || 'the format is unsupported or the file is missing'}.`)
           }} />)}
         </main>
         <div className="resize-handle" onPointerDown={(event) => startPanelResize(event, 'right')} />
@@ -2560,7 +2691,7 @@ function App() {
                         const easing = event.target.value as EasingType
                         updateClip(selectedClip.id, { keyframes: { properties: { ...selectedClip.keyframes?.properties, [activeProperty]: frames.map((item) => item.id === frame.id ? { ...item, easing } : item) } } })
                       }}>{(['linear', 'ease-in', 'ease-out', 'ease-in-out'] as EasingType[]).map((easing) => <option key={easing} value={easing}>{easing}</option>)}</select>
-                      <button className="small-icon-button" title="Go to keyframe" aria-label={`Go to ${property?.label} keyframe`} onClick={() => setPlayhead(selectedClip.start + frame.time)}><Play size={11} /></button>
+                      <button className="small-icon-button" title="Go to keyframe" aria-label={`Go to ${property?.label} keyframe`} onClick={() => seekTimeline(selectedClip.start + frame.time)}><Play size={11} /></button>
                       <button className="small-icon-button" title="Delete keyframe" aria-label={`Delete ${property?.label} keyframe`} onClick={() => updateClip(selectedClip.id, removeKeyframeFromClip(selectedClip, activeProperty, frame.id))}><X size={12} /></button>
                     </div>)}
                   </div>
@@ -2682,7 +2813,7 @@ function App() {
                       })
                       return allFrames.map((frame) => {
                         const left = (frame.time / Math.max(clip.duration, 0.001)) * 100
-                        return <button className="keyframe-dot" key={frame.id} title={`Keyframe: ${frame.property} at ${formatTime(clip.start + frame.time)}`} onClick={(event) => { event.stopPropagation(); setPlayhead(clip.start + frame.time) }} style={{ left: `${left}%` }} />
+                        return <button className="keyframe-dot" key={frame.id} title={`Keyframe: ${frame.property} at ${formatTime(clip.start + frame.time, project.fps)}`} onClick={(event) => { event.stopPropagation(); seekTimeline(clip.start + frame.time) }} style={{ left: `${left}%` }} />
                       })
                     })()}
                     <div className="trim-handle right" onPointerDown={(event) => { if (track.locked) return; beginClipDrag(event, clip, 'right') }} onPointerMove={moveClipDrag} onPointerUp={finishClipDrag} />
