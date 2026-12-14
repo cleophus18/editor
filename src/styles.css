@@ -270,6 +270,9 @@ button:disabled { opacity: .42; cursor: not-allowed; }
 .preview-empty b { font: 600 14px 'Space Grotesk', sans-serif; }
 .preview-empty > span { color: #8b8c93; font-size: 10px; }
 .preview-empty .button { margin-top: 8px; font-size: 10px; padding: 8px 11px; }
+.preview-error { position: absolute; z-index: 20; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; padding: 24px; color: #f0d7d7; text-align: center; background: #100d0de8; }
+.preview-error b { color: #ff9a9a; font: 600 14px 'Space Grotesk', sans-serif; }
+.preview-error span { max-width: 90%; color: #c4b8b8; font-size: 11px; line-height: 1.5; }
 .preview-text { position: absolute; left: 5%; width: 90%; bottom: 11%; text-align: center; font-family: 'DM Sans', Arial, sans-serif; font-weight: 700; line-height: 1.15; text-shadow: 0 2px 8px #000; pointer-events: none; overflow-wrap: anywhere; }
 .preview-controls { display: flex; align-items: center; justify-content: space-between; border-top: 1px solid #24252a; padding: 0 15px; }
 .playback-group { display: flex; gap: 7px; align-items: center; }
