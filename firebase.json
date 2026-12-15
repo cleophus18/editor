@@ -1,5 +1,6 @@
 {
   "hosting": {
+    "site": "frameforge-7731a",
     "public": "dist",
     "ignore": [
       "firebase.json",
