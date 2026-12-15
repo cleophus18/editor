@@ -1,6 +1,8 @@
-# Frameforge Studio
+# Frameforge
 
 A local-first video editor built with React, TypeScript, and Vite. It provides a functional browser editing workflow: import local video, image, and audio files, SVG artwork, SRT subtitles, and local fonts; arrange and trim clips on separate tracks; preview color filters, clip transitions, and titles; autosave projects locally; and render a downloadable WebM composition in browsers with MediaRecorder support.
+
+On launch, a 3-second CT TECH logo screen appears before the project dashboard. The Information tab includes the company credit.
 
 ## Run locally
 
@@ -18,13 +20,13 @@ npm run preview
 
 ## Deploy to Firebase Hosting
 
-The Firebase Hosting project is `miss-tshinyelani`. Sign in with the Firebase CLI account that has access to this project, then run:
+The Firebase project is `miss-tshinyelani`, and its Frameforge Hosting site is `frameforge-7731a`. Sign in with the Firebase CLI account that has access to this project, then run:
 
 ```sh
 npm run deploy
 ```
 
-The deploy command builds the Vite app and publishes `dist/` with SPA fallback routing. Firebase Hosting serves the app at `https://miss-tshinyelani.web.app` and `https://miss-tshinyelani.firebaseapp.com` after a successful deployment. Configure any custom domain separately in the Firebase console; no custom domain is configured by this project.
+The deploy command builds the Vite app and publishes `dist/` with SPA fallback routing. Firebase Hosting serves the app at `https://frameforge-7731a.web.app` and `https://frameforge-7731a.firebaseapp.com` after a successful deployment. The `frameforge` site ID is reserved by another Firebase project, so this site uses the available unique ID `frameforge-7731a`. Configure any custom domain separately in the Firebase console; no custom domain is configured by this project.
 
 ## Editing workflow
 
@@ -33,7 +35,7 @@ The deploy command builds the Vite app and publishes `dist/` with SPA fallback r
 3. Use the playhead and preview controls to review the edit. Add a title from the Text panel and change its text, color, font, and size in the Inspector. Import `.srt` files to add subtitle clips at their cue timings, `.svg` artwork as scalable images, and `.ttf`, `.otf`, `.woff`, or `.woff2` font files for titles.
 4. In Filters, search and browse 40+ built-in looks across 19 categories, illustrated with original offline-ready vector cover art. Apply one or more to the project or to selected clips (Ctrl/Cmd-click timeline clips for multi-select); adjust intensity and color controls, toggle/reorder/remove stack entries, compare the original, copy/paste a stack, favorite looks, and save named custom presets. Filter configuration is saved with the project and used by both the preview and browser canvas export.
 5. In Transitions, click a preset for the selected incoming video/overlay clip or drag it onto the relevant cut. The library includes 30+ original transitions across 14 categories, with illustrated covers and transition-specific visual treatments. Adjust duration, direction, and intensity where relevant; remove or replace the transition from the panel. Supported transitions are rendered in the preview and canvas export. Separate audio timeline clips continue uninterrupted; source-video audio is not extracted or transitioned.
-6. Export to WebM. The browser renders the timeline, visible image/video layers, title layers, filters, transitions, and audio clips to a canvas recording. Rendering runs in real time; keep the tab open until the download starts.
+6. Export to WebM. The browser renders the timeline, visible image/video layers, title layers, filters, transitions, and audio clips to a canvas recording. Rendering runs in real time; keep the tab open until the download starts. Frames are selected from a frame-rate-based timeline schedule and source positions use the same clip timing function as preview. The browser's MediaRecorder still controls container timestamp and duration metadata; this application does not currently remux or independently validate the finished WebM.
 7. Projects autosave to IndexedDB. Use the download icon in the Inspector to export a portable `.frameforge.json` backup that embeds imported media and fonts, and use **Import project** on the home screen to restore it.
 
 ## Additional timeline tools
@@ -47,7 +49,7 @@ The deploy command builds the Vite app and publishes `dist/` with SPA fallback r
 
 ## Current processing and storage limits
 
-- Export is a real browser canvas + `MediaRecorder` render and currently produces WebM only. Encoder/codec availability depends on the browser. It renders at real time, so long edits take time; 4K output may exceed available memory. The export dialog offers 480p, 720p, 1080p, and 4K output, the project aspect ratio, 24/25/30/50/60 FPS, four quality presets, and audio bitrate choices.
+- Export is a real browser canvas + `MediaRecorder` render and currently produces WebM only. Encoder/codec availability and WebM container metadata depend on the browser; this pipeline does not provide timestamped WebCodecs muxing or native MP4/H.264/AAC export. It renders at real time, so long edits take time; 4K output may exceed available memory. The export dialog offers 480p, 720p, 1080p, and 4K output, the project aspect ratio, 24/25/30/50/60 FPS, four quality presets, and audio bitrate choices.
 - Video and image layers (including unlimited independently stacked overlays with adjustable position, size, and opacity), title overlays, editable filter stacks, supported incoming transitions, and overlapping timeline audio are rendered. The WebM canvas renderer uses the same layer order, layout, filter parameters, and transition definitions as the preview; high-resolution multi-layer effects can be CPU-intensive. Transitions apply on a clip's entrance and do not overlap or retime audio. Keyframe animation, video stabilization, chroma key, extracted source-video audio, `.cube` LUT processing, and arbitrary FFmpeg filter graphs are not implemented.
 - Resolution increases are ordinary resampling, not AI enhancement, and cannot reliably restore details that were never captured. No AI model or speech-to-text service is configured.
 - Projects and imported source blobs are stored in the current browser profile using IndexedDB. Browser storage can be cleared, quota-limited, or unavailable in private browsing. Export a portable project backup regularly; the embedded media increases its size.
